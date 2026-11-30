@@ -9,7 +9,7 @@
  * 匯出時一個音的長度算到同一小節的下一個音為止；匯入時只取每個音開始的位置，對回最近的格子。
  * 一個音的長度不是單一種音符時（例如五個十六分音符），匯出會拆成用連結線接起來的幾段。後面那幾段前面有 <?tab-cont?>，
  * 別的軟體會忽略它；我們自己匯入時看到它就知道這不是使用者打的連音，併回前面那個音。
- * 時間的單位：一個四分音符 72 格（divisions），十六分音符 18 格。三連音這類（小節有 d 的拍子）一格一個音符或休止符，
+ * 時間的單位：一個四分音符 72 格（divisions），三十二分音符 9 格。三連音這類（小節有 d 的拍子）一格一個音符或休止符，
  * 帶 <time-modification>；匯入時每一拍找「放得下所有音的最少等分數」，不是八分或十六分就記成那一拍的等分。
  * 所以來回一趟，格數、弦、記號會一樣，但別的軟體打的譜裡跟時值有關的細節（三連音、裝飾音、多聲部）會被簡化。
  */
@@ -19,11 +19,11 @@
   var OPEN = [64, 59, 55, 50, 45, 40];                 /* 第 1 弦到第 6 弦 */
   var STEPS = [['C', 0], ['C', 1], ['D', 0], ['D', 1], ['E', 0], ['F', 0], ['F', 1], ['G', 0], ['G', 1], ['A', 0], ['A', 1], ['B', 0]];
   var STEP_PC = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
-  /* 長度（單位是十六分音符）→ 音符種類和附點 */
-  var KINDS = [[16, 'whole', 0], [12, 'half', 1], [8, 'half', 0], [6, 'quarter', 1], [4, 'quarter', 0], [3, 'eighth', 1], [2, 'eighth', 0], [1, '16th', 0]];
+  /* 長度（單位是三十二分音符）→ 音符種類和附點 */
+  var KINDS = [[32, 'whole', 0], [24, 'half', 1], [16, 'half', 0], [12, 'quarter', 1], [8, 'quarter', 0], [6, 'eighth', 1], [4, 'eighth', 0], [3, '16th', 1], [2, '16th', 0], [1, '32nd', 0]];
   function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
   function parseCell(v) { var m = /^(\d+|x)([hp\/~]?)$/.exec(v || ''); return m ? { v: m[1], m: m[2] } : null; }
-  var Q = 72, S16 = 18;                               /* 四分音符和十六分音符各幾格 */
+  var Q = 72, S32 = 9;                                /* 四分音符和三十二分音符各幾格 */
   /* 連音的寫法：[音符種類, 實際幾個, 原本幾個]。sub 是一拍幾個八分音符（2 = 一般的拍，3 = 6/8 這類） */
   function tupletOf(sub, k) {
     if (sub === 2) return k === 3 ? ['eighth', 3, 2] : k === 6 ? ['16th', 3, 2] : null;
@@ -128,13 +128,13 @@
           });
         });
       }
-      function span16(n16) { return pieces(n16).map(function (k) { return [k[0] * S16, k[1], k[2]]; }); }
-      /* 一段普通的拍子（八分、十六分）：每個音的長度算到下一個音或這一段結束 */
+      function span(ticks) { return pieces(ticks / S32).map(function (k) { return [k[0] * S32, k[1], k[2]]; }); }
+      /* 一段普通的拍子（八分、十六分、三十二分）：每個音的長度算到下一個音或這一段結束 */
       function plain(c0, c1) {
         var cols = []; for (var c = c0; c < c1; c++) if (has(c)) cols.push(c);
-        if (!cols.length) { span16((c1 - c0) * colT / S16).forEach(function (k) { out += noteXml({ rest: true, dur: k[0], kind: k }); }); return; }
-        if (cols[0] > c0) span16((cols[0] - c0) * colT / S16).forEach(function (k) { out += noteXml({ rest: true, dur: k[0], kind: k }); });
-        cols.forEach(function (c, i) { emit(c, span16(((i + 1 < cols.length ? cols[i + 1] : c1) - c) * colT / S16)); });
+        if (!cols.length) { span((c1 - c0) * colT).forEach(function (k) { out += noteXml({ rest: true, dur: k[0], kind: k }); }); return; }
+        if (cols[0] > c0) span((cols[0] - c0) * colT).forEach(function (k) { out += noteXml({ rest: true, dur: k[0], kind: k }); });
+        cols.forEach(function (c, i) { emit(c, span(((i + 1 < cols.length ? cols[i + 1] : c1) - c) * colT)); });
       }
       var dv = [], bi, anyNote = false;
       for (bi = 0; bi < meter.beats; bi++) dv.push(bar.d && bar.d[bi] ? bar.d[bi] : per);
@@ -259,8 +259,8 @@
       }
       if (!meterId) meterId = '4/4';
       meter = METERS[meterId]; var base = meter.beats * meter.sub, sub = meter.sub;
-      /* 每一拍找「放得下這一拍所有音的最少等分數」。都放不下（五連音之類）就擠進十六分音符的格子 */
-      var beatLen = div * (sub === 3 ? 1.5 : 1), order = sub === 3 ? [3, 6, 2, 4, 9] : [2, 4, 3, 6], ks = [], bi;
+      /* 每一拍找「放得下這一拍所有音的最少等分數」（最細到三十二分音符）。都放不下（五連音之類）就擠進十六分音符的格子 */
+      var beatLen = div * (sub === 3 ? 1.5 : 1), order = sub === 3 ? [3, 6, 2, 4, 9, 12] : [2, 4, 3, 6, 8], ks = [], bi;
       raw.forEach(function (r) { r.beat = Math.floor(r.start / beatLen + 1e-6); r.frac = (r.start - r.beat * beatLen) / beatLen; });
       for (bi = 0; bi < meter.beats; bi++) {
         var mine = raw.filter(function (r) { return r.beat === bi; }), pick = 0;
@@ -297,7 +297,7 @@
 
     if (badMeter) notes.push('拍號 ' + badMeter + ' 還不支援，當成 4/4 匯入，小節裡放不下的音被丟掉了');
     if (meterChange) notes.push('曲子中途有換拍號，這裡整首只能用一種拍號，後面的小節可能對不上');
-    if (snapped) notes.push(snapped + ' 個音的節奏這裡還放不下（例如五連音、三十二分音符），移到最近的十六分音符格子');
+    if (snapped) notes.push(snapped + ' 個音的節奏這裡還放不下（例如五連音、六十四分音符），移到最近的十六分音符格子');
     if (grace) notes.push(grace + ' 個裝飾音沒有匯入');
     if (dropped) notes.push(dropped + ' 個音放不進格子或六條弦，沒有匯入');
     return { song: song, notes: notes };
