@@ -1,0 +1,289 @@
+/*
+ * 六線譜：MusicXML 匯出和匯入
+ *
+ *   TabXML.toXML(song, meter)          一首曲子 → MusicXML 文字。meter 是 { beats, sub, base }
+ *   TabXML.fromXML(text, 檔名, METERS) MusicXML 文字 → { song, notes }。notes 是要告訴使用者的事（哪些東西帶不進來）
+ *   TabXML.readMxl(ArrayBuffer)        壓縮的 .mxl → Promise<MusicXML 文字>
+ *
+ * 我們的譜記的是「每個音在第幾格開始」，MusicXML 要的是每個音多長。
+ * 匯出時一個音的長度算到同一小節的下一個音為止；匯入時只取每個音開始的位置，對回最近的格子。
+ * 一個音的長度不是單一種音符時（例如五個十六分音符），匯出會拆成用連結線接起來的幾段。後面那幾段前面有 <?tab-cont?>，
+ * 別的軟體會忽略它；我們自己匯入時看到它就知道這不是使用者打的連音，併回前面那個音。
+ * 所以來回一趟，格數、弦、記號會一樣，但別的軟體打的譜裡跟時值有關的細節（三連音、裝飾音、多聲部）會被簡化。
+ */
+(function () {
+  'use strict';
+
+  var OPEN = [64, 59, 55, 50, 45, 40];                 /* 第 1 弦到第 6 弦 */
+  var STEPS = [['C', 0], ['C', 1], ['D', 0], ['D', 1], ['E', 0], ['F', 0], ['F', 1], ['G', 0], ['G', 1], ['A', 0], ['A', 1], ['B', 0]];
+  var STEP_PC = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+  /* 長度（單位是十六分音符）→ 音符種類和附點 */
+  var KINDS = [[16, 'whole', 0], [12, 'half', 1], [8, 'half', 0], [6, 'quarter', 1], [4, 'quarter', 0], [3, 'eighth', 1], [2, 'eighth', 0], [1, '16th', 0]];
+  function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+  function parseCell(v) { var m = /^(\d+|x)([hp\/~]?)$/.exec(v || ''); return m ? { v: m[1], m: m[2] } : null; }
+  function pieces(d) { var out = []; KINDS.forEach(function (k) { while (d >= k[0]) { out.push(k); d -= k[0]; } }); return out; }
+
+  /* ================= 匯出 ================= */
+  function toXML(song, meter) {
+    var base = meter.base, barLen = base * 2;          /* 一小節幾個十六分音符 */
+    var compound = meter.sub === 3;
+
+    /* 先走一遍，找出跨音的關係：哪個音是搥弦／勾弦／滑音的目標，哪個音後面接著連音 */
+    var incoming = {}, tieOut = {}, last = [null, null, null, null, null, null];
+    song.bars.forEach(function (bar, b) {
+      for (var c = 0; c < bar.n; c++) for (var s = 0; s < 6; s++) {
+        var q = parseCell(bar.c[c + ',' + s]); if (!q) continue;
+        var key = b + ':' + c + ':' + s, pv = last[s];
+        if (pv) { if (q.m === '~') tieOut[pv.key] = true; else if (pv.m && pv.m !== '~') incoming[key] = pv.m; }
+        last[s] = { key: key, m: q.m };
+      }
+    });
+
+    function noteXml(o) {
+      /* o：{ rest, cont, chord, s, f, mute, dur, kind, tieStart, tieStop, mark, inc, roll, hold } */
+      var x = '      ' + (o.cont ? '<?tab-cont?>' : '') + '<note>';
+      if (o.rest) x += '<rest/>';
+      else {
+        var m = OPEN[o.s] + o.f, st = STEPS[m % 12];
+        if (o.chord) x += '<chord/>';
+        x += '<pitch><step>' + st[0] + '</step>' + (st[1] ? '<alter>1</alter>' : '') + '<octave>' + (Math.floor(m / 12) - 1) + '</octave></pitch>';
+      }
+      x += '<duration>' + o.dur + '</duration>';
+      if (o.tieStop) x += '<tie type="stop"/>';
+      if (o.tieStart) x += '<tie type="start"/>';
+      x += '<voice>1</voice><type>' + o.kind[1] + '</type>' + (o.kind[2] ? '<dot/>' : '');
+      if (o.rest) return x + '</note>\n';
+      if (o.mute) x += '<notehead>x</notehead>';
+      var n = '';
+      if (o.tieStop) n += '<tied type="stop"/>';
+      if (o.tieStart) n += '<tied type="start"/>';
+      if (o.inc === 'h' || o.inc === 'p') n += '<slur type="stop" number="1"/>';
+      if (o.mark === 'h' || o.mark === 'p') n += '<slur type="start" number="1"/>';
+      if (o.inc === '/') n += '<slide type="stop" number="1"/>';
+      if (o.mark === '/') n += '<slide type="start" number="1" line-type="solid"/>';
+      var t = '<string>' + (o.s + 1) + '</string><fret>' + o.f + '</fret>';
+      if (o.inc === 'h') t += '<hammer-on type="stop" number="1"/>';
+      if (o.inc === 'p') t += '<pull-off type="stop" number="1"/>';
+      if (o.mark === 'h') t += '<hammer-on type="start" number="1">H</hammer-on>';
+      if (o.mark === 'p') t += '<pull-off type="start" number="1">P</pull-off>';
+      n += '<technical>' + t + '</technical>';
+      if (o.roll) n += '<arpeggiate/>';
+      if (o.hold) n += '<fermata/>';
+      return x + '<notations>' + n + '</notations></note>\n';
+    }
+    function words(text, where) { return '      <direction placement="' + where + '"><direction-type><words>' + esc(text) + '</words></direction-type></direction>\n'; }
+
+    var out = '<?xml version="1.0" encoding="UTF-8"?>\n' +
+      '<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 3.1 Partwise//EN" "http://www.musicxml.org/dtds/partwise.dtd">\n' +
+      '<score-partwise version="3.1">\n  <work><work-title>' + esc(song.title || '未命名') + '</work-title></work>\n' +
+      '  <identification><encoding><software>六線譜</software></encoding></identification>\n' +
+      '  <part-list><score-part id="P1"><part-name>Guitar</part-name></score-part></part-list>\n  <part id="P1">\n';
+
+    var inVolta = false;
+    song.bars.forEach(function (bar, b) {
+      var unit = bar.n > base ? 1 : 2, r = bar.r || {}, hold = bar.h || {}, f = bar.f || {};
+      out += '    <measure number="' + (b + 1) + '">\n';
+      if (b === 0) {
+        out += '      <attributes><divisions>4</divisions><key><fifths>0</fifths></key>' +
+          '<time><beats>' + (compound ? meter.beats * 3 : meter.beats) + '</beats><beat-type>' + (compound ? 8 : 4) + '</beat-type></time>' +
+          '<clef><sign>TAB</sign><line>5</line></clef><staff-details><staff-lines>6</staff-lines>' +
+          [['E', 2], ['A', 2], ['D', 3], ['G', 3], ['B', 3], ['E', 4]].map(function (t, i) { return '<staff-tuning line="' + (i + 1) + '"><tuning-step>' + t[0] + '</tuning-step><tuning-octave>' + t[1] + '</tuning-octave></staff-tuning>'; }).join('') +
+          '</staff-details></attributes>\n';
+        var qpm = Math.round(song.bpm * (compound ? 1.5 : 1));
+        out += '      <direction placement="above"><direction-type><metronome><beat-unit>quarter</beat-unit>' + (compound ? '<beat-unit-dot/>' : '') + '<per-minute>' + song.bpm + '</per-minute></metronome></direction-type><sound tempo="' + qpm + '"/></direction>\n';
+      }
+      if (bar.rs || bar.v) {
+        if (bar.v) inVolta = true;
+        out += '      <barline location="left">' + (bar.v ? '<ending number="' + parseInt(bar.v, 10) + '" type="start">' + esc(bar.v) + '</ending>' : '') + (bar.rs ? '<bar-style>heavy-light</bar-style><repeat direction="forward"/>' : '') + '</barline>\n';
+      }
+      if (bar.tag) out += words(bar.tag, 'above');
+
+      var cols = [], c, s;
+      for (c = 0; c < bar.n; c++) { var any = false; for (s = 0; s < 6; s++) if (parseCell(bar.c[c + ',' + s])) any = true; if (any) cols.push(c); }
+      if (!cols.length) out += '      <note><rest measure="yes"/><duration>' + barLen + '</duration><voice>1</voice></note>\n';
+      else {
+        if (cols[0] > 0) pieces(cols[0] * unit).forEach(function (k) { out += noteXml({ rest: true, dur: k[0], kind: k }); });
+        cols.forEach(function (c, i) {
+          var end = (i + 1 < cols.length ? cols[i + 1] : bar.n) * unit, ps = pieces(end - c * unit);
+          if (f[c]) out += words(f[c].split('').join(' '), 'below');
+          var mem = r[c] ? (r[c] === 1 || r[c] === true ? '012345' : String(r[c])) : '';
+          var notes = [];
+          for (var s = 5; s >= 0; s--) { var q = parseCell(bar.c[c + ',' + s]); if (q) notes.push({ s: s, q: q, key: b + ':' + c + ':' + s }); }
+          var ring = notes.filter(function (nt) { return nt.q.v !== 'x'; });   /* 悶音不延續：後面幾段只留有音高的音，都沒有就放休止符 */
+          ps.forEach(function (k, pi) {
+            var firstP = pi === 0, lastP = pi === ps.length - 1, list = firstP ? notes : ring;
+            if (!list.length) { out += noteXml({ rest: true, dur: k[0], kind: k }); return; }
+            list.forEach(function (nt, ni) {
+              var mute = nt.q.v === 'x';
+              out += noteXml({ cont: !firstP, chord: ni > 0, s: nt.s, f: mute ? 0 : Number(nt.q.v), mute: mute, dur: k[0], kind: k,
+                tieStop: !firstP || nt.q.m === '~', tieStart: !mute && (!lastP || !!tieOut[nt.key]),
+                mark: lastP || mute ? nt.q.m : '', inc: firstP ? incoming[nt.key] : '',
+                roll: firstP && mem.indexOf(nt.s) >= 0, hold: (lastP || mute) && !!hold[c] });
+            });
+          });
+        });
+      }
+      if (bar.re || (inVolta && (bar.re || b === song.bars.length - 1 || (song.bars[b + 1] && song.bars[b + 1].v)))) {
+        var endV = inVolta && (bar.re || b === song.bars.length - 1 || (song.bars[b + 1] && song.bars[b + 1].v));
+        out += '      <barline location="right">' + (bar.re ? '<bar-style>light-heavy</bar-style>' : '') + (endV ? '<ending number="1" type="' + (bar.re ? 'stop' : 'discontinue') + '"/>' : '') + (bar.re ? '<repeat direction="backward"/>' : '') + '</barline>\n';
+        if (endV) inVolta = false;
+      }
+      out += '    </measure>\n';
+    });
+    return out + '  </part>\n</score-partwise>\n';
+  }
+
+  /* ================= 匯入 ================= */
+  function kids(el, name) { var out = []; for (var i = 0; el && i < el.children.length; i++) if (el.children[i].localName === name) out.push(el.children[i]); return out; }
+  function kid(el, name) { return kids(el, name)[0] || null; }
+  function txt(el, name) { var k = kid(el, name); return k ? k.textContent.trim() : ''; }
+  function deep(el, name) { return el ? el.getElementsByTagName(name) : []; }
+
+  function fromXML(text, fileName, METERS) {
+    var doc = new DOMParser().parseFromString(text, 'application/xml');
+    if (doc.getElementsByTagName('parsererror').length) throw new Error('xml');
+    var root = doc.documentElement;
+    if (root.localName === 'score-timewise') throw new Error('timewise');
+    if (root.localName !== 'score-partwise') throw new Error('not-musicxml');
+    var parts = kids(root, 'part'); if (!parts.length) throw new Error('empty');
+    var notes = [];
+
+    /* 選有六線譜資料（<fret>）的那一軌；都沒有就用第一軌，弦和格數照音高推 */
+    var part = null, i;
+    for (i = 0; i < parts.length && !part; i++) if (deep(parts[i], 'fret').length) part = parts[i];
+    var hasFret = !!part; if (!part) part = parts[0];
+    if (parts.length > 1) notes.push('檔案裡有 ' + parts.length + ' 軌，只匯入' + (hasFret ? '有六線譜的那一軌' : '第一軌'));
+    if (!hasFret) notes.push('檔案裡沒有六線譜的弦和格數，是照音高推算的，把位可能跟原本不一樣');
+
+    var title = txt(kid(root, 'work'), 'work-title') || txt(root, 'movement-title') || String(fileName || '').replace(/\.(musicxml|xml|mxl)$/i, '') || '匯入的譜';
+    var song = { id: 's' + Date.now().toString(36) + Math.floor(Math.random() * 1296).toString(36), title: title, bpm: 80, at: Date.now(), bars: [] };
+
+    var div = 1, meterId = null, meter = null, octShift = 0, chrom = 0, bpmSet = false;
+    var grace = 0, snapped = 0, dropped = 0, badMeter = '', meterChange = false, pendingVolta = '';
+    kids(part, 'measure').forEach(function (ms, mi) {
+      var pos = 0, lastStart = 0, raw = [], bar = { n: 8, tag: '', c: {} }, rolls = {}, holds = {};
+      var cont = false;
+      for (var j = 0; j < ms.childNodes.length; j++) {
+        var el = ms.childNodes[j];
+        if (el.nodeType === 7 && el.target === 'tab-cont') { cont = true; continue; }
+        if (el.nodeType !== 1) continue;
+        var nm = el.localName, isCont = cont && nm === 'note'; cont = false;
+        if (nm === 'attributes') {
+          if (txt(el, 'divisions')) div = Number(txt(el, 'divisions')) || 1;
+          var tm = kid(el, 'time');
+          if (tm) {
+            var id = txt(tm, 'beats') + '/' + txt(tm, 'beat-type');
+            if (!meterId) { meterId = METERS[id] ? id : '4/4'; if (!METERS[id]) badMeter = id; }
+            else if (id !== meterId && id !== badMeter) meterChange = true;
+          }
+          var tr = kid(el, 'transpose'); if (tr) { octShift = Number(txt(tr, 'octave-change')) || 0; chrom = Number(txt(tr, 'chromatic')) || 0; }
+        }
+        else if (nm === 'backup') pos -= Number(txt(el, 'duration')) || 0;
+        else if (nm === 'forward') pos += Number(txt(el, 'duration')) || 0;
+        else if (nm === 'direction') {
+          var w = deep(el, 'words')[0]; if (w && !bar.tag && w.textContent.trim()) bar.tag = w.textContent.trim().slice(0, 28);
+          var sd = kid(el, 'sound');
+          if (sd && sd.getAttribute('tempo') && !bpmSet) { song._qpm = Number(sd.getAttribute('tempo')); bpmSet = true; }
+        }
+        else if (nm === 'barline') {
+          var rp = kid(el, 'repeat'), en = kid(el, 'ending');
+          if (rp && rp.getAttribute('direction') === 'forward') bar.rs = true;
+          if (rp && rp.getAttribute('direction') === 'backward') bar.re = true;
+          if (en && en.getAttribute('type') === 'start') { var num = parseInt(en.getAttribute('number'), 10); if (num === 1 || num === 2) bar.v = num + '.'; }
+        }
+        else if (nm === 'note') {
+          if (kid(el, 'grace')) { grace++; continue; }
+          var dur = Number(txt(el, 'duration')) || 0, isChord = !!kid(el, 'chord'), start = isChord ? lastStart : pos;
+          if (!isChord) { lastStart = pos; pos += dur; }
+          if (kid(el, 'rest')) continue;
+          var tech = deep(el, 'technical')[0], fr = tech ? txt(tech, 'fret') : '', stg = tech ? txt(tech, 'string') : '';
+          if (hasFret && fr === '') continue;                     /* 同一個音在五線譜那一行的分身 */
+          var s, f;
+          if (fr !== '' && stg !== '') { s = Number(stg) - 1; f = Number(fr); }
+          else {
+            var p = kid(el, 'pitch'); if (!p) continue;
+            var m = (Number(txt(p, 'octave')) + 1) * 12 + STEP_PC[txt(p, 'step')] + (Number(txt(p, 'alter')) || 0) + octShift * 12 + chrom;
+            s = -1; f = 99;
+            for (var k = 0; k < 6; k++) { var ff = m - OPEN[k]; if (ff >= 0 && ff < f) { f = ff; s = k; } }
+            if (s < 0) { dropped++; continue; }
+          }
+          if (!(s >= 0 && s < 6) || !(f >= 0 && f <= 24)) { dropped++; continue; }
+          var ties = kids(el, 'tie').map(function (t) { return t.getAttribute('type'); });
+          var mark = '';
+          if (ties.indexOf('stop') >= 0 && !isCont) mark = '~';   /* 接續段的連結線是拆音符拆出來的，要看的是它帶的技巧記號 */
+          else if (tech && [].some.call(kids(tech, 'hammer-on'), function (t) { return t.getAttribute('type') === 'start'; })) mark = 'h';
+          else if (tech && [].some.call(kids(tech, 'pull-off'), function (t) { return t.getAttribute('type') === 'start'; })) mark = 'p';
+          else if ([].some.call(deep(el, 'slide'), function (t) { return t.getAttribute('type') === 'start'; })) mark = '/';
+          var head = txt(el, 'notehead');
+          if (isCont) {   /* 我們自己拆出來的接續段：記號和延長記回前面那個音，這一段不另外算一個音 */
+            for (var h2 = raw.length - 1; h2 >= 0; h2--) if (raw[h2].s === s && raw[h2].start < start) {
+              if (mark && mark !== '~') raw[h2].m = mark;
+              if (deep(el, 'fermata').length) raw[h2].hold = true;
+              break;
+            }
+            continue;
+          }
+          raw.push({ start: start, s: s, v: head === 'x' ? 'x' : String(f), m: head === 'x' ? '' : mark, roll: deep(el, 'arpeggiate').length > 0, hold: deep(el, 'fermata').length > 0 });
+        }
+      }
+      if (!meterId) meterId = '4/4';
+      meter = METERS[meterId]; var base = meter.beats * meter.sub, six = div / 4, fine = false;
+      raw.forEach(function (r) { var fp = r.start / six, fc = Math.round(fp); if (Math.abs(fp - fc) > 0.01) snapped++; r.fc = fc; if (fc % 2) fine = true; });
+      bar.n = fine ? base * 2 : base;
+      raw.forEach(function (r) {
+        var c = fine ? r.fc : r.fc / 2;
+        if (c < 0 || c >= bar.n) { dropped++; return; }
+        var key = c + ',' + r.s; if (bar.c[key]) return;           /* 同一格同一弦只留第一個 */
+        bar.c[key] = r.v + r.m;
+        if (r.roll) rolls[c] = (rolls[c] || '') + r.s;
+        if (r.hold) holds[c] = 1;
+      });
+      Object.keys(rolls).forEach(function (c) { (bar.r || (bar.r = {}))[c] = rolls[c].split('').sort().join(''); });
+      if (Object.keys(holds).length) bar.h = holds;
+      song.bars.push(bar);
+    });
+    if (!song.bars.length) throw new Error('empty');
+
+    if (meterId && meterId !== '4/4') song.meter = meterId;
+    var m2 = METERS[meterId || '4/4'];
+    if (song._qpm) song.bpm = Math.max(30, Math.min(200, Math.round(song._qpm / (m2.sub === 3 ? 1.5 : 1))));
+    delete song._qpm;
+    /* 連音是「這個音延長、不重彈」：前面同一條弦沒有音可以接的就當成一般的音 */
+    var seen = [0, 0, 0, 0, 0, 0];
+    song.bars.forEach(function (bar) { for (var c = 0; c < bar.n; c++) for (var s = 0; s < 6; s++) { var v = bar.c[c + ',' + s]; if (!v) continue; if (/~$/.test(v) && !seen[s]) bar.c[c + ',' + s] = v.slice(0, -1); seen[s] = 1; } });
+
+    if (badMeter) notes.push('拍號 ' + badMeter + ' 還不支援，當成 4/4 匯入，小節裡放不下的音被丟掉了');
+    if (meterChange) notes.push('曲子中途有換拍號，這裡整首只能用一種拍號，後面的小節可能對不上');
+    if (snapped) notes.push(snapped + ' 個音不在八分或十六分音符的格子上（例如三連音），移到最近的格子');
+    if (grace) notes.push(grace + ' 個裝飾音沒有匯入');
+    if (dropped) notes.push(dropped + ' 個音放不進格子或六條弦，沒有匯入');
+    return { song: song, notes: notes };
+  }
+
+  /* ================= .mxl（zip） ================= */
+  function inflate(bytes) { return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer(); }
+  function readMxl(buf) {
+    var u8 = new Uint8Array(buf), dv = new DataView(buf), eocd = -1, i;
+    for (i = u8.length - 22; i >= 0 && i > u8.length - 66000; i--) if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    if (eocd < 0) return Promise.reject(new Error('zip'));
+    var count = dv.getUint16(eocd + 10, true), p = dv.getUint32(eocd + 16, true), files = {}, order = [], dec = new TextDecoder();
+    for (i = 0; i < count && dv.getUint32(p, true) === 0x02014b50; i++) {
+      var method = dv.getUint16(p + 10, true), csize = dv.getUint32(p + 20, true), nlen = dv.getUint16(p + 28, true), xlen = dv.getUint16(p + 30, true), clen = dv.getUint16(p + 32, true), off = dv.getUint32(p + 42, true);
+      var name = dec.decode(u8.subarray(p + 46, p + 46 + nlen));
+      files[name] = { method: method, csize: csize, off: off }; order.push(name);
+      p += 46 + nlen + xlen + clen;
+    }
+    function get(name) {
+      var f = files[name]; if (!f) return Promise.reject(new Error('zip'));
+      var start = f.off + 30 + dv.getUint16(f.off + 26, true) + dv.getUint16(f.off + 28, true), data = u8.subarray(start, start + f.csize);
+      if (f.method === 0) return Promise.resolve(dec.decode(data));
+      if (f.method !== 8 || !window.DecompressionStream) return Promise.reject(new Error('zip'));
+      return inflate(data).then(function (b) { return dec.decode(b); });
+    }
+    var pick = function () { return order.filter(function (n) { return !/^META-INF\//.test(n) && /\.(xml|musicxml)$/i.test(n); })[0]; };
+    if (!files['META-INF/container.xml']) return get(pick());
+    return get('META-INF/container.xml').then(function (c) { var m = /full-path="([^"]+)"/.exec(c); return get(m && files[m[1]] ? m[1] : pick()); });
+  }
+
+  window.TabXML = { toXML: toXML, fromXML: fromXML, readMxl: readMxl };
+})();
