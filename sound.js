@@ -15,6 +15,7 @@
  *   Guitar.sound.tick(延遲, 是否重拍)                  節拍器
  *   Guitar.sound.hush()                              所有還在響、或已經排好還沒響的聲音很快淡掉（按停止時用）
  *   Guitar.sound.now()                               聲音的時鐘（秒）。要排在時間 T 的音，延遲就給 T - now()
+ *   Guitar.sound.lag()                               排在時間 T 的音，實際從喇叭出來是 T + lag()（秒）。畫面要跟聽到的聲音對齊就用 now() - lag()
  *   Guitar.sound.prepare([midi, …])                  先把這些音高的弦聲算好（開始播之前用，第一個和弦才不會因為邊算邊排而晚到）
  *   Guitar.sound.ready()                             回傳 Promise<能不能播>。要播一串音之前先等它，不然手機上第一個音會沒聲音
  *
@@ -251,7 +252,20 @@
     voices = [null, null, null, null, null, null];
   }
   function now() { return ctx ? ctx.currentTime : 0; }
+  /* 聲音排在時鐘上的某個時間，真的從喇叭出來還要再晚一點：裝置的輸出延遲（手機喇叭幾十毫秒，藍牙耳機可以到 0.2 秒以上），
+     加上最後兩個壓縮器各 6 毫秒的預先延遲。瀏覽器有的直接給（outputLatency），有的要從 getOutputTimestamp 推：
+     它說「performanceTime 那一刻，喇叭正在放時鐘上 contextTime 的聲音」，跟現在的時鐘一比就知道晚多少 */
+  function lag() {
+    if (!ctx) return 0;
+    var l = 0;
+    if (ctx.outputLatency > 0) l = ctx.outputLatency;
+    else if (ctx.getOutputTimestamp) {
+      try { var ts = ctx.getOutputTimestamp(); if (ts && ts.performanceTime > 0) l = ctx.currentTime - (ts.contextTime + (performance.now() - ts.performanceTime) / 1000); } catch (e) {}
+    }
+    if (!(l > 0)) l = ctx.baseLatency > 0 ? ctx.baseLatency : 0;
+    return Math.min(0.6, l + 0.012);
+  }
   function prepare(list) { if (ctx) list.forEach(function (m) { strand(m, false); }); }
 
-  window.Guitar = { midi: midi, sound: { pluck: pluck, slur: slur, harm: harm, tap: tap, slideOut: slideOut, ringing: ringing, thud: thud, knock: knock, tick: tick, hush: hush, now: now, prepare: prepare, ready: ready } };
+  window.Guitar = { midi: midi, sound: { pluck: pluck, slur: slur, harm: harm, tap: tap, slideOut: slideOut, ringing: ringing, thud: thud, knock: knock, tick: tick, hush: hush, now: now, lag: lag, prepare: prepare, ready: ready } };
 })();
