@@ -154,12 +154,12 @@
     <div class="blocks" id="list"></div>
     <p class="empty" id="none" hidden>還沒有曲子。按「新增一首」，把你手上的譜一個音一個音點進來。</p>
     <div class="card io">
-      譜只存在這台裝置的這個瀏覽器，不會上傳。一首歌一個檔案：在曲子裡按「存成檔案」或「分享連結」，到另一台再匯入。
+      譜只存在這台裝置的這個瀏覽器，不會上傳。一首歌一個檔案：在曲子裡按「存成檔案」或「分享連結」，到另一台再匯入。「匯入檔案」也可以讀 MusicXML（.musicxml、.xml、.mxl）。
       <div class="rowb" style="margin-top:10px">
         <button class="btn solid" id="imp-file-btn" type="button">匯入檔案</button>
         <button class="btn" id="imp-open" type="button">貼上連結</button>
         <button class="btn" id="exp-file" type="button">全部存成一個檔案</button>
-        <input id="imp-file" type="file" accept=".json,application/json" multiple hidden>
+        <input id="imp-file" type="file" accept=".json,.musicxml,.xml,.mxl,application/json,application/xml,text/xml,application/vnd.recordare.musicxml+xml,application/vnd.recordare.musicxml" multiple hidden>
       </div>
       <p class="msg" id="io-msg" style="margin:8px 0 0;min-height:1.4em"></p>
       <div id="imp-box" hidden>
@@ -179,7 +179,8 @@
     </div>
     <div class="rowb share" id="share">
       <button class="chip" id="sh-link" type="button">分享連結</button>
-      <button class="chip" id="sh-file" type="button">存成檔案</button><span class="msg" id="sh-msg"></span>
+      <button class="chip" id="sh-file" type="button">存成檔案</button>
+      <button class="chip" id="sh-xml" type="button">匯出 MusicXML</button><span class="msg" id="sh-msg"></span>
     </div>
     <div class="card io" id="paste-box" hidden>
       把文字六線譜貼在這裡。六條弦各一行（e B G D A E 開頭、用 | 分小節），下面一行寫拍子（4/4 是 1 & 2 & 3 & 4 &，6/8 是 1 2 3 4 5 6）。先選好拍號再貼。
@@ -244,6 +245,7 @@
 </div></div>
 
 <script src="sound.js"></script>
+<script src="musicxml.js"></script>
 <script>
 (function () {
   'use strict';
@@ -409,10 +411,11 @@
     var pl = linkPayload(text);
     return (pl ? unpack(pl) : Promise.resolve().then(function () { return JSON.parse(text); })).then(validSongs);
   }
-  function saveFile(name, obj, msgId) {
+  function saveFile(name, obj, msgId, mime) {   /* obj 是物件就存成 JSON，是字串就照 mime 存 */
     name = name.replace(/[\\\/:*?"<>|]/g, '_');   /* 檔名不能有的字元 */
-    var blob = new Blob([JSON.stringify(obj)], { type: 'application/json' }), file = null;
-    try { file = new File([blob], name, { type: 'application/json' }); } catch (e) {}
+    var type = mime || 'application/json';
+    var blob = new Blob([typeof obj === 'string' ? obj : JSON.stringify(obj)], { type: type }), file = null;
+    try { file = new File([blob], name, { type: type }); } catch (e) {}
     if (file && navigator.canShare && navigator.canShare({ files: [file] })) {   /* 手機：跳出分享選單（AirDrop、存到檔案…） */
       navigator.share({ files: [file] }).then(function () { flashMsg(msgId, '已交給分享選單'); }, function () {});
       return;
@@ -432,17 +435,31 @@
     saveFile('六線譜-全部-' + stamp() + '.json', bundle(ids), 'io-msg');
   });
   $('imp-file-btn').addEventListener('click', function () { $('imp-file').click(); });
+  /* 一個檔案 → { list: 曲子, notes: 要告訴使用者的事 }。JSON 是我們自己的檔案，其他當成 MusicXML */
+  function readFile(f) {
+    var xml = function (text) { var r = TabXML.fromXML(text, f.name, METERS); return { list: [r.song], notes: r.notes.map(function (n) { return '「' + r.song.title + '」' + n; }) }; };
+    if (/\.mxl$/i.test(f.name)) return f.arrayBuffer().then(TabXML.readMxl).then(xml);
+    return f.text().then(function (text) { return /^\s*</.test(text) ? xml(text) : readText(text).then(function (list) { return { list: list, notes: [] }; }); });
+  }
   $('imp-file').addEventListener('change', function () {
     var files = Array.prototype.slice.call(this.files || []); this.value = ''; if (!files.length) return;
-    var bad = 0;
-    Promise.all(files.map(function (f) { return f.text().then(readText).catch(function () { bad++; return []; }); })).then(function (lists) {
-      return importSongs([].concat.apply([], lists));
-    }).then(function (r) { showList(); flashMsg('io-msg', summary(r) + (bad ? '；' + bad + ' 個檔案不是六線譜的檔案' : '')); });
+    var bad = [], notes = [];
+    Promise.all(files.map(function (f) { return readFile(f).catch(function () { bad.push(f.name); return { list: [], notes: [] }; }); })).then(function (rs) {
+      rs.forEach(function (r) { notes = notes.concat(r.notes); });
+      return importSongs([].concat.apply([], rs.map(function (r) { return r.list; })));
+    }).then(function (r) {
+      showList(); flashMsg('io-msg', summary(r) + (bad.length ? '；讀不懂的檔案：' + bad.join('、') : ''));
+      /* MusicXML 帶不進來的東西要講清楚，不能默默丟掉 */
+      if (notes.length) ask('匯入完成，有幾件事要知道', '<ul style="margin:10px 0 0;padding-left:20px;font-size:14px;line-height:1.7;color:var(--ink-2)">' + notes.map(function (n) { return '<li>' + esc(n) + '</li>'; }).join('') + '</ul>', [['知道了', true, 'solid']]);
+    });
   });
   $('imp-open').addEventListener('click', function () { $('imp-box').hidden = !$('imp-box').hidden; if (!$('imp-box').hidden) $('imp-text').focus(); });
   $('imp').addEventListener('click', function () {
     readText($('imp-text').value.trim()).then(importSongs).then(function (r) { $('imp-text').value = ''; $('imp-box').hidden = true; showList(); flashMsg('io-msg', summary(r)); },
       function () { flashMsg('io-msg', '讀不懂這段文字：要貼分享連結'); });
+  });
+  $('sh-xml').addEventListener('click', function () {
+    saveFile((song.title || '未命名') + '.musicxml', TabXML.toXML(song, meterOf(song)), 'sh-msg', 'application/vnd.recordare.musicxml+xml');
   });
   $('sh-file').addEventListener('click', function () { saveFile((song.title || '未命名') + '.json', bundle([song.id]), 'sh-msg'); });
   $('sh-link').addEventListener('click', function () {
