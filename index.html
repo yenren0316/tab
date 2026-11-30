@@ -98,6 +98,7 @@
   .ov .fm{stroke:var(--root);stroke-width:1.6;fill:none;stroke-linecap:round}
   .ov .fd{fill:var(--root)}
   .ov .fl{fill:var(--root);font-size:9.5px;font-weight:800;text-anchor:middle;font-family:inherit}
+  .tools .chip:disabled{opacity:.35}
   .tools .chip.on{background:var(--root);border-color:var(--root);color:#fff}
   .ov .rp{stroke:var(--ink);fill:var(--ink)}
   .ov .vt{stroke:var(--ink-2);stroke-width:1.2;fill:none}
@@ -198,7 +199,10 @@
           <div class="tools" id="tools">
             <button class="chip" type="button" data-t="play1">▶ 這小節</button>
             <button class="chip" type="button" data-t="playon">▶ 從這裡</button>
+            <button class="chip" type="button" data-t="undo" disabled>↶ 復原</button>
+            <button class="chip" type="button" data-t="redo" disabled>↷ 重做</button>
             <button class="chip" type="button" data-t="add">＋ 小節</button>
+            <button class="chip" type="button" data-t="del">－ 刪除這小節</button>
             <button class="chip" type="button" data-t="dup">複製這小節</button>
             <button class="chip" type="button" data-t="res">8 / 16 格</button>
             <button class="chip" type="button" data-t="fing" aria-pressed="false">指法</button>
@@ -210,7 +214,6 @@
             <button class="chip" type="button" data-t="re">反覆止 𝄇</button>
             <button class="chip" type="button" data-t="volta">1. / 2. 房</button>
             <button class="chip" type="button" data-t="clr">清空這小節</button>
-            <button class="chip" type="button" data-t="del">刪除這小節</button>
             <button class="chip" type="button" data-t="paste">貼上文字譜</button>
             <button class="chip" type="button" data-t="rm">刪除整首</button>
           </div>
@@ -263,6 +266,31 @@
   function save() {
     try { localStorage.setItem(KEY, JSON.stringify(db)); $('saved').textContent = '已存在這支手機'; }
     catch (e) { $('saved').textContent = '存不進去，請先複製備份'; }
+    track();
+  }
+  /* ---------- 復原和重做 ----------
+     只記小節的內容（曲名和速度不算）。每次存檔時跟上一次比，不一樣就把上一次的樣子放進 undo。
+     紀錄只在這次打開這首曲子的期間有效，離開或重新整理就清掉。 */
+  var hist = { undo: [], redo: [], last: null };
+  function paintHist() {
+    var t = $('tools'); if (!t) return;
+    t.querySelector('[data-t="undo"]').disabled = !hist.undo.length;
+    t.querySelector('[data-t="redo"]').disabled = !hist.redo.length;
+  }
+  function track() {
+    if (!song || !db.songs[song.id]) return;
+    var j = JSON.stringify(song.bars);
+    if (hist.last !== null && j !== hist.last) { hist.undo.push(hist.last); if (hist.undo.length > 200) hist.undo.shift(); hist.redo = []; }
+    hist.last = j; paintHist();
+  }
+  function stepHist(from, to) {
+    if (!from.length) return;
+    stop();
+    to.push(hist.last); hist.last = from.pop();
+    song.bars = JSON.parse(hist.last); song.at = Date.now();
+    sel.b = Math.min(sel.b, song.bars.length - 1); sel.col = Math.min(sel.col, song.bars[sel.b].n - 1);
+    save(); paint();   /* 內容跟 hist.last 一樣，save 不會再記一筆 */
+    var col = colEl(sel.b, sel.col); if (col) col.scrollIntoView({ block: 'nearest' });
   }
   function newBar(n) { return { n: n || 8, tag: '', c: {} }; }
 
@@ -410,6 +438,7 @@
   /* ---------- 一首曲子 ---------- */
   function showSong(id, startEditing) {
     song = db.songs[id];
+    hist = { undo: [], redo: [], last: JSON.stringify(song.bars) }; paintHist();
     document.body.classList.remove('is-list');
     $('v-list').hidden = true; $('v-song').hidden = false; $('back').hidden = false;
     sel = { b: 0, col: 0, s: 0 };
@@ -651,6 +680,12 @@
   $('fkeys').addEventListener('click', function (e) { var b = e.target.closest('.key'); if (b) press(b.dataset.k); });
   document.addEventListener('keydown', function (e) {
     if (!editing || !song || /^(INPUT|TEXTAREA)$/.test(e.target.tagName)) return;
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'z' || e.key === 'Z' || e.key === 'y')) {   /* Ctrl/⌘+Z 復原，加 Shift 或 Ctrl+Y 重做 */
+      e.preventDefault();
+      if (e.key === 'y' || e.shiftKey) stepHist(hist.redo, hist.undo); else stepHist(hist.undo, hist.redo);
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     var map = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down', Backspace: 'bk', Delete: 'bk', ' ': 'right', Enter: 'right' };
     var k = map[e.key] || (/^[0-9xhp\/~tT]$/.test(e.key) ? e.key : null);
     if (k) { e.preventDefault(); press(k); }
@@ -658,6 +693,8 @@
   $('tools').addEventListener('click', function (e) {
     var t = e.target.closest('.chip'); if (!t) return;
     var b = sel.b, bar = song.bars[b], k = t.dataset.t;
+    if (k === 'undo') { stepHist(hist.undo, hist.redo); return; }
+    if (k === 'redo') { stepHist(hist.redo, hist.undo); return; }
     if (k === 'play1' || k === 'playon') { if (pl.on) stop(); else startPlay(k === 'play1'); return; }
     if (k === 'hold' || k === 'holdm') {   /* ＋ 多半拍（最多四拍），－ 少半拍，減到零就拿掉 */
       var hh = bar.h || (bar.h = {}), cur = hh[sel.col] || 0;
