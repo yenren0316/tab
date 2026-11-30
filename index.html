@@ -36,6 +36,7 @@
   /* 一首曲子 */
   .shead{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-top:6px}
   .shead h2{font-size:25px;font-weight:800;line-height:1.25}
+  .shead .opts{display:flex;flex-wrap:wrap;gap:4px 16px}
   .shead .meter{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:13px;font-weight:700;color:var(--ink-3)}
   .shead select{font:inherit;font-size:15px;font-weight:800;color:var(--ink);background:var(--card);border:1px solid var(--line-strong);border-radius:10px;padding:5px 8px}
   .shead h2 .mt{font-size:14px;font-weight:700;color:var(--ink-3);margin-left:6px}
@@ -276,12 +277,15 @@
 (function () {
   'use strict';
 
-  /* 資料：{ v:1, songs:{ id:{ id, title, bpm, meter, at, bars:[ { n, tag:'', c:{ '格,弦':'7p' } } ] } } }
+  /* 資料：{ v:1, songs:{ id:{ id, title, bpm, meter, capo, at, bars:[ { n, tag:'', c:{ '格,弦':'7p' } } ] } } }
      meter 是拍號（選填，沒有就是 4/4），見下面的 METERS。bpm 是一分鐘幾「拍」：4/4 的一拍是四分音符，6/8 的一拍是附點四分音符（三個八分音符）。
+     capo 是移調夾夾在第幾格（選填，1–12，沒有就是沒夾）。格數都是從移調夾算起，發聲時整首升高 capo 個半音。
      n 是這小節切成幾格：一格一個八分音符（4/4 是 8、6/8 是 6），或切細一倍變成十六分音符（16、12）。弦 0 是第 1 弦。
      d（選填）是每一拍各自切成幾等分，例如 4/4 的 [2,3,2,2] 是第二拍三連音。有 d 的時候 n 是能同時放下每一拍的最小公倍數格數，
      每一拍只顯示自己那幾格（其他格是空的、不顯示）。沒有 d 就是每一拍都照 n 平均切，跟以前一樣。
-     每一格的內容是「格數」加上最多一個記號（h 搥弦、p 勾弦、/ 滑音、~ 連音），或單獨一個 x（悶音）。
+     每一格的內容是「格數」，後面可以接 ~（連音：接著同一條弦前一個音，不重彈），再接 h（搥弦）、p（勾弦）、/（滑音）其中一個
+     （從這個音往同一條弦的下一個音搥、勾、滑）；或單獨一個 x（悶音）。例如 '5~p' 是延續前面的 5，再勾到下一個音。
+     舊資料最多一個記號（'5~'、'5p'），照樣能讀。格子內容一律用 CELL 解析，不要另外寫正規表示式。
      小節上另外可以有（都是選填，舊資料沒有這些欄位也能讀）：
        f:{ '格':'T12' }  那一格下面的指法圈，由上到下     r:{ '格':1 | '012' }  那一格是琶音（R）：1 是那一格所有的音，字串是只包含哪幾條弦
        h:{ '格':1 }      那一格的音延長幾拍才往下走（自由拍、延長記號），可以是 0.5 的倍數
@@ -393,7 +397,7 @@
     var ids = Object.keys(db.songs).sort(function (a, b) { return (db.songs[b].at || 0) - (db.songs[a].at || 0); });
     $('list').innerHTML = ids.map(function (id) {
       var s = db.songs[id];
-      return '<div class="card blk"><a class="blk-a" href="?s=' + encodeURIComponent(id) + '"><h2>' + esc(s.title || '未命名') + '</h2><p>' + s.bars.length + ' 小節 · ' + (METERS[s.meter] ? s.meter : '4/4') + ' · 速度 ' + s.bpm + '</p></a>' +
+      return '<div class="card blk"><a class="blk-a" href="?s=' + encodeURIComponent(id) + '"><h2>' + esc(s.title || '未命名') + '</h2><p>' + s.bars.length + ' 小節 · ' + (METERS[s.meter] ? s.meter : '4/4') + ' · 速度 ' + s.bpm + (s.capo ? ' · 移調夾 ' + s.capo : '') + '</p></a>' +
         '<button class="blk-x" type="button" data-del="' + esc(id) + '" aria-label="刪除「' + esc(s.title || '未命名') + '」">刪除</button></div>';
     }).join('');
     $('none').hidden = ids.length > 0;
@@ -434,7 +438,9 @@
     if (!d || typeof d !== 'object' || !d.songs || typeof d.songs !== 'object') throw new Error('bad');
     return Object.keys(d.songs).map(function (id) {
       var x = d.songs[id]; if (!x || !Array.isArray(x.bars) || !x.bars.length) return null;
-      x.id = id; x.title = String(x.title || ''); x.bpm = Number(x.bpm) || 80; return x;
+      x.id = id; x.title = String(x.title || ''); x.bpm = Number(x.bpm) || 80;
+      if (x.capo != null) { var cp = Math.round(Number(x.capo)); if (cp >= 1 && cp <= 12) x.capo = cp; else delete x.capo; }
+      return x;
     }).filter(Boolean);
   }
   /* 匯入一批曲子。這台沒有的直接加；已經有同一首的一首一首問。回傳 { added, replaced, copied, skipped, same, last } */
@@ -444,7 +450,7 @@
       if (i >= list.length) { save(); return Promise.resolve(r); }
       var x = list[i++], cur = db.songs[x.id];
       if (!cur) { db.songs[x.id] = x; r.added++; r.last = x.id; return next(); }
-      if (JSON.stringify(cur.bars) === JSON.stringify(x.bars) && cur.title === x.title) { r.same++; r.last = r.last || x.id; return next(); }
+      if (JSON.stringify(cur.bars) === JSON.stringify(x.bars) && cur.title === x.title && (cur.capo || 0) === (x.capo || 0)) { r.same++; r.last = r.last || x.id; return next(); }
       var newer = (x.at || 0) > (cur.at || 0) ? 'in' : (x.at || 0) < (cur.at || 0) ? 'here' : '';
       var body = '<table><tr><th></th><th>這台裝置</th><th>要匯入的</th></tr>' +
         '<tr><td>曲名</td><td>' + esc(cur.title || '未命名') + '</td><td>' + esc(x.title || '未命名') + '</td></tr>' +
@@ -582,11 +588,14 @@
     var cur = METERS[song.meter] ? song.meter : '4/4';
     $('title-box').innerHTML = editing
       ? '<input id="title" type="text" placeholder="曲名" value="' + esc(song.title) + '" autocomplete="off">' +
-        '<label class="meter">拍號 <select id="meter">' + Object.keys(METERS).map(function (k) { return '<option' + (k === cur ? ' selected' : '') + '>' + k + '</option>'; }).join('') + '</select></label>'
-      : '<h2>' + esc(song.title || '未命名') + (cur !== '4/4' ? ' <small class="mt">' + cur + '</small>' : '') + '</h2>';
+        '<div class="opts"><label class="meter">拍號 <select id="meter">' + Object.keys(METERS).map(function (k) { return '<option' + (k === cur ? ' selected' : '') + '>' + k + '</option>'; }).join('') + '</select></label>' +
+        '<label class="meter">移調夾 <select id="capo">' + [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(function (k) { return '<option value="' + k + '"' + (k === (song.capo || 0) ? ' selected' : '') + '>' + (k ? '第 ' + k + ' 格' : '沒夾') + '</option>'; }).join('') + '</select></label></div>'
+      : '<h2>' + esc(song.title || '未命名') + (cur !== '4/4' ? ' <small class="mt">' + cur + '</small>' : '') + (song.capo ? ' <small class="mt">移調夾 ' + song.capo + '</small>' : '') + '</h2>';
     if (!editing) return;
     $('title').addEventListener('input', function () { song.title = this.value; song.at = Date.now(); save(); });
     $('meter').addEventListener('change', function () { setMeter(this.value); });
+    /* 移調夾只影響發出來的音高，譜上的格數不變 */
+    $('capo').addEventListener('change', function () { var v = Number(this.value); if (v) song.capo = v; else delete song.capo; song.at = Date.now(); save(); });
   }
   $('mode').addEventListener('click', function () { setEditing(!editing); paint(); });
   /* 換拍號：每個小節改成新拍號的格數（原本切細的維持切細）。放不下的音會被丟掉，所以有音會被丟掉時先問 */
@@ -610,8 +619,8 @@
 
   function cellHtml(v) {
     if (!v) return '';
-    var m = /^(\d+|x)([hp\/~]?)$/.exec(v); if (!m) return '<span>' + esc(v) + '</span>';
-    return '<span>' + m[1] + (m[2] ? '<i>' + (m[2] === '~' ? '⌒' : m[2]) + '</i>' : '') + '</span>';
+    var q = parse(v); if (!q) return '<span>' + esc(v) + '</span>';
+    return '<span>' + q.v + (q.t || q.m ? '<i>' + (q.t ? '⌒' : '') + q.m + '</i>' : '') + '</span>';
   }
   function paint() {
     var h = '';
@@ -635,7 +644,9 @@
   }
 
   /* ---------- 記號 ---------- */
-  function parse(v) { var m = /^(\d+|x)([hp\/~]?)$/.exec(v || ''); return m ? { v: m[1], m: m[2] } : null; }
+  /* 一格的內容 → { v: 格數或 x, t: 是不是連音（'~' 或 ''）, m: 往下一個音的記號（'h' 'p' '/' 或 ''） } */
+  var CELL = /^(\d+|x)(~?)([hp\/]?)$/;
+  function parse(v) { var m = CELL.exec(v || ''); return m ? { v: m[1], t: m[2], m: m[3] } : null; }
   function cellOf(bar, c, s) { return parse(bar.c[c + ',' + s]); }
   function rollOf(bar, c) {
     var v = (bar.r || {})[c], out = [];
@@ -693,12 +704,13 @@
     /* 連結線、搥弦、勾弦、滑音 */
     function arc(xa, xb, y) { return '<path class="arc" d="M' + xa + ' ' + y + 'Q' + ((xa + xb) / 2) + ' ' + (y - Math.min(11, 5 + (xb - xa) / 9)) + ' ' + xb + ' ' + y + '"/>'; }
     for (c = 0; c < n; c++) for (s = 0; s < 6; s++) {
-      var q = cellOf(bar, c, s); if (!q || !q.m) continue;
+      var q = cellOf(bar, c, s); if (!q || (!q.t && !q.m)) continue;
       var y = Y(s) - 8.5, c2;
-      if (q.m === '~') {
+      if (q.t) {
         for (c2 = c - 1; c2 >= 0 && !cellOf(bar, c2, s); c2--) {}
         h += arc(c2 >= 0 ? X(c2) + 3 : x0 + 1, X(c) - 3, y);
-      } else {
+      }
+      if (q.m) {
         for (c2 = c + 1; c2 < n && !cellOf(bar, c2, s); c2++) {}
         var xb = c2 < n ? X(c2) : x0 + W;
         if (q.m === '/') h += '<line class="arc" x1="' + (X(c) + 7) + '" y1="' + (Y(s) + 4) + '" x2="' + (xb - 7) + '" y2="' + (Y(s) - 4) + '"/>';
@@ -711,7 +723,7 @@
     if (prev) for (s = 0; s < 6; s++) {
       var pc, pq = null, fc;
       for (pc = prev.n - 1; pc >= 0 && !(pq = cellOf(prev, pc, s)); pc--) {}
-      if (!pq || !pq.m || pq.m === '~') continue;
+      if (!pq || !pq.m) continue;
       for (fc = 0; fc < n && !cellOf(bar, fc, s); fc++) {}
       if (fc >= n) continue;
       if (pq.m === '/') h += '<line class="arc" x1="' + (x0 + 1) + '" y1="' + (Y(s) + 2) + '" x2="' + (X(fc) - 7) + '" y2="' + (Y(s) - 4) + '"/>';
@@ -782,8 +794,8 @@
   function paintDiv() {
     var t = $('tools'); if (!t || !song) return;
     var bar = song.bars[sel.b]; if (!bar) return;
-    var q = cellOf(bar, sel.col, sel.s), mk = q ? q.m : '', compound = meterOf(song).sub === 3, cur = divs(song, bar)[beatOf(bar, sel.col)];
-    Array.prototype.forEach.call(t.querySelectorAll('[data-pad="tech"] [data-k]'), function (e) { e.classList.toggle('on', !!mk && e.dataset.k === mk); });
+    var q = cellOf(bar, sel.col, sel.s), compound = meterOf(song).sub === 3, cur = divs(song, bar)[beatOf(bar, sel.col)];
+    Array.prototype.forEach.call(t.querySelectorAll('[data-pad="tech"] [data-k]'), function (e) { var k = e.dataset.k; e.classList.toggle('on', !!q && (k === '~' ? !!q.t : !!q.m && k === q.m)); });
     t.querySelector('[data-t="roll"]').classList.toggle('on', rollOf(bar, sel.col).indexOf(sel.s) >= 0);
     var hv = (bar.h || {})[sel.col] || 0;
     t.querySelector('[data-t="hold"]').textContent = hv ? '延長 ＋（' + hv + '）' : '延長 ＋';
@@ -806,7 +818,7 @@
   }
   function notesAt(b, c) {
     var bar = song.bars[b], out = [];
-    for (var s = 0; s < 6; s++) { var v = bar.c[c + ',' + s]; if (v) { var m = /^(\d+|x)([hp\/~]?)$/.exec(v); if (m) out.push({ s: s, mute: m[1] === 'x', f: m[1] === 'x' ? 0 : Number(m[1]), tie: m[2] === '~' }); } }
+    for (var s = 0; s < 6; s++) { var q = cellOf(bar, c, s); if (q) out.push({ s: s, mute: q.v === 'x', f: q.v === 'x' ? 0 : Number(q.v), tie: !!q.t }); }
     return out;
   }
   /* 這個音是不是搥弦、勾弦、滑音的目標：同一條弦的前一個音（這小節裡往前找，找不到就是上一小節最後一個）帶著 h、p、/。
@@ -815,20 +827,22 @@
     var bar = song.bars[b], q = null, c2;
     for (c2 = c - 1; c2 >= 0 && !(q = cellOf(bar, c2, s)); c2--) {}
     if (!q && b > 0) { var pv = song.bars[b - 1]; for (c2 = pv.n - 1; c2 >= 0 && !(q = cellOf(pv, c2, s)); c2--) {} }
-    return q && q.m && q.m !== '~' ? q.m : '';
+    return q ? q.m : '';
   }
+  /* 實際發出的音高：格數從移調夾算起 */
+  function pitch(s, f) { return Guitar.midi(s, f + ((song && song.capo) || 0)); }
   /* 發出一格裡的音。at 是要發聲的時間（聲音的時鐘，播放時會提前排好），沒給就是現在。
      音會一直響到同一條弦彈下一個音或打悶音為止；搥、勾、滑的目標音不重撥；連音那條弦還在響就不重撥。
      力度：拍子開頭重一點，好幾個音一起彈時最高的那個（通常是旋律）重一點 */
   function sound(b, c, at) {
     var bar = song.bars[b], mem = rollOf(bar, c), k = 0, notes = notesAt(b, c);
     var onBeat = c % (bar.n / meterOf(song).beats) === 0, top = -1, topM = -1;
-    if (notes.length > 1) notes.forEach(function (n) { var m = Guitar.midi(n.s, n.f); if (!n.mute && m > topM) { topM = m; top = n.s; } });
+    if (notes.length > 1) notes.forEach(function (n) { var m = pitch(n.s, n.f); if (!n.mute && m > topM) { topM = m; top = n.s; } });
     notes.reverse().forEach(function (n) {   /* 由低音弦往高音弦 */
       /* 延遲每個音當下才算，不要先算好一個共用：排好幾個音的期間聲音的時鐘可能已經往前走了一點 */
-      var d = (at == null ? 0 : Math.max(0, at - Guitar.sound.now())) + (mem.indexOf(n.s) >= 0 ? (k++) * 0.045 : 0), m = Guitar.midi(n.s, n.f);
+      var d = (at == null ? 0 : Math.max(0, at - Guitar.sound.now())) + (mem.indexOf(n.s) >= 0 ? (k++) * 0.045 : 0), m = pitch(n.s, n.f);
       var vel = 0.72 + (onBeat ? 0.06 : 0) + (n.s === top ? 0.07 : 0), into;
-      if (n.mute) Guitar.sound.thud(Guitar.midi(n.s, 0), d, n.s);
+      if (n.mute) Guitar.sound.thud(pitch(n.s, 0), d, n.s);
       else if (n.tie) { if (!Guitar.sound.ringing(n.s, d)) Guitar.sound.pluck(m, d, vel, n.s); }
       else if ((into = slurInto(b, c, n.s))) Guitar.sound.slur(m, d, n.s, into, vel);
       else Guitar.sound.pluck(m, d, vel, n.s);
@@ -872,16 +886,18 @@
   }
   function press(k) {
     if (fing && k !== 'up' && k !== 'down') return pressFing(k === 't' ? 'T' : k);
-    var cur = song.bars[sel.b].c[sel.col + ',' + sel.s] || '', m = /^(\d+|x)([hp\/~]?)$/.exec(cur);
+    var q = cellOf(song.bars[sel.b], sel.col, sel.s);
     if (/^\d$/.test(k)) {
       /* 剛打過一位數再打一位，就是兩位數的格數（最高 24 格） */
-      var two = m && /^\d$/.test(m[1]) && !m[2] && Number(m[1] + k) <= 24 && m[1] !== '0' ? m[1] + k : k;
-      setCell(two); if (two.length === 1) Guitar.sound.pluck(Guitar.midi(sel.s, Number(two)), 0, 0.7, sel.s);
+      var two = q && /^\d$/.test(q.v) && !q.t && !q.m && Number(q.v + k) <= 24 && q.v !== '0' ? q.v + k : k;
+      setCell(two); if (two.length === 1) Guitar.sound.pluck(pitch(sel.s, Number(two)), 0, 0.7, sel.s);
     }
     else if (k === 'x') setCell('x');
     else if (k === 'bk') setCell('');
-    else if ('hp/~'.indexOf(k) >= 0) { if (m && m[1] !== 'x') setCell(m[1] + (m[2] === k ? '' : k)); }
-    else if (k === 'nomark') { if (m && m[2]) setCell(m[1]); }
+    /* 連音（接前面）和搥勾滑（接後面）可以同時有；搥、勾、滑三個只能選一個 */
+    else if (k === '~') { if (q && q.v !== 'x') setCell(q.v + (q.t ? '' : '~') + q.m); }
+    else if ('hp/'.indexOf(k) >= 0) { if (q && q.v !== 'x') setCell(q.v + q.t + (q.m === k ? '' : k)); }
+    else if (k === 'nomark') { if (q && (q.t || q.m)) setCell(q.v); }
     else if (k === 'left') move(-1);
     else if (k === 'right') move(1);
     else if (k === 'up') select(sel.b, sel.col, Math.max(0, sel.s - 1));
@@ -992,7 +1008,8 @@
           tk.lastIndex = lo;
           while ((t = tk.exec(row)) && t.index < hi) {
             var tie = t[0][0] === '(', at = t.index + (tie ? 1 : 0);
-            notes.push({ s: s, at: at, v: t[1].toLowerCase() + (t[1].toLowerCase() === 'x' ? '' : tie ? '~' : (t[2] || '')) });
+            var tv = t[1].toLowerCase(), tt = tie || t[2] === '~', tm = t[2] && t[2] !== '~' ? t[2] : '';
+            notes.push({ s: s, at: at, v: tv === 'x' ? 'x' : tv + (tt ? '~' : '') + tm });
           }
         }
         var base = meterOf(song).base, n = base;
@@ -1101,7 +1118,7 @@
       if (!ok) { stop(); flashMsg('saved', '聲音剛才卡住了，已經重新接好，請再按一次播放'); return; }
       /* 前兩小節用到的音先算好，第一個和弦才不會邊算邊排、晚一點才響 */
       var ms = [];
-      [pl.b, pl.b + 1].forEach(function (b) { var bar = song.bars[b]; if (bar) Object.keys(bar.c).forEach(function (key) { var q = parse(bar.c[key]); if (q && q.v !== 'x') ms.push(Guitar.midi(Number(key.split(',')[1]), Number(q.v))); }); });
+      [pl.b, pl.b + 1].forEach(function (b) { var bar = song.bars[b]; if (bar) Object.keys(bar.c).forEach(function (key) { var q = parse(bar.c[key]); if (q && q.v !== 'x') ms.push(pitch(Number(key.split(',')[1]), Number(q.v))); }); });
       Guitar.sound.prepare(ms);
       pl.t = Guitar.sound.now() + 0.06; pump();
     });
