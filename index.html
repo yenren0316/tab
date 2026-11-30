@@ -203,7 +203,8 @@
             <button class="chip" type="button" data-t="res">8 / 16 格</button>
             <button class="chip" type="button" data-t="fing" aria-pressed="false">指法</button>
             <button class="chip" type="button" data-t="roll">琶音 R</button>
-            <button class="chip" type="button" data-t="hold">延長 +拍</button>
+            <button class="chip" type="button" data-t="hold">延長 ＋</button>
+            <button class="chip" type="button" data-t="holdm">延長 －</button>
             <button class="chip" type="button" data-t="tag">文字</button>
             <button class="chip" type="button" data-t="rs">𝄆 反覆起</button>
             <button class="chip" type="button" data-t="re">反覆止 𝄇</button>
@@ -658,9 +659,9 @@
     var t = e.target.closest('.chip'); if (!t) return;
     var b = sel.b, bar = song.bars[b], k = t.dataset.t;
     if (k === 'play1' || k === 'playon') { if (pl.on) stop(); else startPlay(k === 'play1'); return; }
-    if (k === 'hold') {   /* 按一下多半拍，到兩拍之後再按就取消 */
+    if (k === 'hold' || k === 'holdm') {   /* ＋ 多半拍（最多四拍），－ 少半拍，減到零就拿掉 */
       var hh = bar.h || (bar.h = {}), cur = hh[sel.col] || 0;
-      cur = cur >= 2 ? 0 : cur + 0.5;
+      cur = k === 'hold' ? Math.min(4, cur + 0.5) : Math.max(0, cur - 0.5);
       if (cur) hh[sel.col] = cur; else delete hh[sel.col];
       song.at = Date.now(); save(); drawBar(b); return;
     }
