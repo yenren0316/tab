@@ -9,6 +9,8 @@
  * 匯出時一個音的長度算到同一小節的下一個音為止；匯入時只取每個音開始的位置，對回最近的格子。
  * 一個音的長度不是單一種音符時（例如五個十六分音符），匯出會拆成用連結線接起來的幾段。後面那幾段前面有 <?tab-cont?>，
  * 別的軟體會忽略它；我們自己匯入時看到它就知道這不是使用者打的連音，併回前面那個音。
+ * 時間的單位：一個四分音符 72 格（divisions），十六分音符 18 格。三連音這類（小節有 d 的拍子）一格一個音符或休止符，
+ * 帶 <time-modification>；匯入時每一拍找「放得下所有音的最少等分數」，不是八分或十六分就記成那一拍的等分。
  * 所以來回一趟，格數、弦、記號會一樣，但別的軟體打的譜裡跟時值有關的細節（三連音、裝飾音、多聲部）會被簡化。
  */
 (function () {
@@ -21,12 +23,19 @@
   var KINDS = [[16, 'whole', 0], [12, 'half', 1], [8, 'half', 0], [6, 'quarter', 1], [4, 'quarter', 0], [3, 'eighth', 1], [2, 'eighth', 0], [1, '16th', 0]];
   function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
   function parseCell(v) { var m = /^(\d+|x)([hp\/~]?)$/.exec(v || ''); return m ? { v: m[1], m: m[2] } : null; }
+  var Q = 72, S16 = 18;                               /* 四分音符和十六分音符各幾格 */
+  /* 連音的寫法：[音符種類, 實際幾個, 原本幾個]。sub 是一拍幾個八分音符（2 = 一般的拍，3 = 6/8 這類） */
+  function tupletOf(sub, k) {
+    if (sub === 2) return k === 3 ? ['eighth', 3, 2] : k === 6 ? ['16th', 3, 2] : null;
+    return k === 2 ? ['eighth', 2, 3] : k === 4 ? ['16th', 4, 6] : k === 9 ? ['16th', 3, 2] : null;
+  }
+  function gcd(a, b) { return b ? gcd(b, a % b) : a; }
   function pieces(d) { var out = []; KINDS.forEach(function (k) { while (d >= k[0]) { out.push(k); d -= k[0]; } }); return out; }
 
   /* ================= 匯出 ================= */
   function toXML(song, meter) {
-    var base = meter.base, barLen = base * 2;          /* 一小節幾個十六分音符 */
-    var compound = meter.sub === 3;
+    var base = meter.base, compound = meter.sub === 3;
+    var beatT = compound ? Q * 1.5 : Q, barT = meter.beats * beatT;   /* 一拍、一小節各幾格 */
 
     /* 先走一遍，找出跨音的關係：哪個音是搥弦／勾弦／滑音的目標，哪個音後面接著連音 */
     var incoming = {}, tieOut = {}, last = [null, null, null, null, null, null];
@@ -40,7 +49,7 @@
     });
 
     function noteXml(o) {
-      /* o：{ rest, cont, chord, s, f, mute, dur, kind, tieStart, tieStop, mark, inc, roll, hold } */
+      /* o：{ rest, cont, chord, s, f, mute, dur（格）, kind, tm（連音）, tieStart, tieStop, mark, inc, roll, hold } */
       var x = '      ' + (o.cont ? '<?tab-cont?>' : '') + '<note>';
       if (o.rest) x += '<rest/>';
       else {
@@ -52,6 +61,7 @@
       if (o.tieStop) x += '<tie type="stop"/>';
       if (o.tieStart) x += '<tie type="start"/>';
       x += '<voice>1</voice><type>' + o.kind[1] + '</type>' + (o.kind[2] ? '<dot/>' : '');
+      if (o.tm) x += '<time-modification><actual-notes>' + o.tm[1] + '</actual-notes><normal-notes>' + o.tm[2] + '</normal-notes></time-modification>';
       if (o.rest) return x + '</note>\n';
       if (o.mute) x += '<notehead>x</notehead>';
       var n = '';
@@ -81,10 +91,10 @@
 
     var inVolta = false;
     song.bars.forEach(function (bar, b) {
-      var unit = bar.n > base ? 1 : 2, r = bar.r || {}, hold = bar.h || {}, f = bar.f || {};
+      var r = bar.r || {}, hold = bar.h || {}, f = bar.f || {}, per = bar.n / meter.beats, colT = barT / bar.n;
       out += '    <measure number="' + (b + 1) + '">\n';
       if (b === 0) {
-        out += '      <attributes><divisions>4</divisions><key><fifths>0</fifths></key>' +
+        out += '      <attributes><divisions>' + Q + '</divisions><key><fifths>0</fifths></key>' +
           '<time><beats>' + (compound ? meter.beats * 3 : meter.beats) + '</beats><beat-type>' + (compound ? 8 : 4) + '</beat-type></time>' +
           '<clef><sign>TAB</sign><line>5</line></clef><staff-details><staff-lines>6</staff-lines>' +
           [['E', 2], ['A', 2], ['D', 3], ['G', 3], ['B', 3], ['E', 4]].map(function (t, i) { return '<staff-tuning line="' + (i + 1) + '"><tuning-step>' + t[0] + '</tuning-step><tuning-octave>' + t[1] + '</tuning-octave></staff-tuning>'; }).join('') +
@@ -98,30 +108,51 @@
       }
       if (bar.tag) out += words(bar.tag, 'above');
 
-      var cols = [], c, s;
-      for (c = 0; c < bar.n; c++) { var any = false; for (s = 0; s < 6; s++) if (parseCell(bar.c[c + ',' + s])) any = true; if (any) cols.push(c); }
-      if (!cols.length) out += '      <note><rest measure="yes"/><duration>' + barLen + '</duration><voice>1</voice></note>\n';
-      else {
-        if (cols[0] > 0) pieces(cols[0] * unit).forEach(function (k) { out += noteXml({ rest: true, dur: k[0], kind: k }); });
-        cols.forEach(function (c, i) {
-          var end = (i + 1 < cols.length ? cols[i + 1] : bar.n) * unit, ps = pieces(end - c * unit);
-          if (f[c]) out += words(f[c].split('').join(' '), 'below');
-          var mem = r[c] ? (r[c] === 1 || r[c] === true ? '012345' : String(r[c])) : '';
-          var notes = [];
-          for (var s = 5; s >= 0; s--) { var q = parseCell(bar.c[c + ',' + s]); if (q) notes.push({ s: s, q: q, key: b + ':' + c + ':' + s }); }
-          var ring = notes.filter(function (nt) { return nt.q.v !== 'x'; });   /* 悶音不延續：後面幾段只留有音高的音，都沒有就放休止符 */
-          ps.forEach(function (k, pi) {
-            var firstP = pi === 0, lastP = pi === ps.length - 1, list = firstP ? notes : ring;
-            if (!list.length) { out += noteXml({ rest: true, dur: k[0], kind: k }); return; }
-            list.forEach(function (nt, ni) {
-              var mute = nt.q.v === 'x';
-              out += noteXml({ cont: !firstP, chord: ni > 0, s: nt.s, f: mute ? 0 : Number(nt.q.v), mute: mute, dur: k[0], kind: k,
-                tieStop: !firstP || nt.q.m === '~', tieStart: !mute && (!lastP || !!tieOut[nt.key]),
-                mark: lastP || mute ? nt.q.m : '', inc: firstP ? incoming[nt.key] : '',
-                roll: firstP && mem.indexOf(nt.s) >= 0, hold: (lastP || mute) && !!hold[c] });
-            });
+      var has = function (c) { for (var s = 0; s < 6; s++) if (parseCell(bar.c[c + ',' + s])) return true; return false; };
+      /* 一格（或一個和弦）寫成幾個 <note>。ps 是長度拆出來的幾段，tm 是連音 */
+      function emit(c, ps, tm) {
+        if (f[c]) out += words(f[c].split('').join(' '), 'below');
+        var mem = r[c] ? (r[c] === 1 || r[c] === true ? '012345' : String(r[c])) : '';
+        var notes = [];
+        for (var s = 5; s >= 0; s--) { var q = parseCell(bar.c[c + ',' + s]); if (q) notes.push({ s: s, q: q, key: b + ':' + c + ':' + s }); }
+        var ring = notes.filter(function (nt) { return nt.q.v !== 'x'; });   /* 悶音不延續：後面幾段只留有音高的音，都沒有就放休止符 */
+        ps.forEach(function (k, pi) {
+          var firstP = pi === 0, lastP = pi === ps.length - 1, list = firstP ? notes : ring;
+          if (!list.length) { out += noteXml({ rest: true, dur: k[0], kind: k, tm: tm }); return; }
+          list.forEach(function (nt, ni) {
+            var mute = nt.q.v === 'x';
+            out += noteXml({ cont: !firstP, chord: ni > 0, s: nt.s, f: mute ? 0 : Number(nt.q.v), mute: mute, dur: k[0], kind: k, tm: tm,
+              tieStop: !firstP || nt.q.m === '~', tieStart: !mute && (!lastP || !!tieOut[nt.key]),
+              mark: lastP || mute ? nt.q.m : '', inc: firstP ? incoming[nt.key] : '',
+              roll: firstP && mem.indexOf(nt.s) >= 0, hold: (lastP || mute) && !!hold[c] });
           });
         });
+      }
+      function span16(n16) { return pieces(n16).map(function (k) { return [k[0] * S16, k[1], k[2]]; }); }
+      /* 一段普通的拍子（八分、十六分）：每個音的長度算到下一個音或這一段結束 */
+      function plain(c0, c1) {
+        var cols = []; for (var c = c0; c < c1; c++) if (has(c)) cols.push(c);
+        if (!cols.length) { span16((c1 - c0) * colT / S16).forEach(function (k) { out += noteXml({ rest: true, dur: k[0], kind: k }); }); return; }
+        if (cols[0] > c0) span16((cols[0] - c0) * colT / S16).forEach(function (k) { out += noteXml({ rest: true, dur: k[0], kind: k }); });
+        cols.forEach(function (c, i) { emit(c, span16(((i + 1 < cols.length ? cols[i + 1] : c1) - c) * colT / S16)); });
+      }
+      var dv = [], bi, anyNote = false;
+      for (bi = 0; bi < meter.beats; bi++) dv.push(bar.d && bar.d[bi] ? bar.d[bi] : per);
+      for (var cc = 0; cc < bar.n; cc++) if (has(cc)) anyNote = true;
+      if (!anyNote) out += '      <note><rest measure="yes"/><duration>' + barT + '</duration><voice>1</voice></note>\n';
+      else {
+        var from = 0;                                   /* 還沒寫出去的普通拍子從哪一格開始 */
+        for (bi = 0; bi < meter.beats; bi++) {
+          var tp = tupletOf(meter.sub, dv[bi]);
+          if (!tp) continue;
+          if (bi * per > from) plain(from, bi * per);
+          for (var j = 0; j < dv[bi]; j++) {            /* 連音的拍子：一格一個音符或休止符 */
+            var cj = bi * per + j * per / dv[bi], kind = [beatT / dv[bi], tp[0], 0];
+            if (has(cj)) emit(cj, [kind], tp); else out += noteXml({ rest: true, dur: kind[0], kind: kind, tm: tp });
+          }
+          from = (bi + 1) * per;
+        }
+        if (from < bar.n) plain(from, bar.n);
       }
       if (bar.re || (inVolta && (bar.re || b === song.bars.length - 1 || (song.bars[b + 1] && song.bars[b + 1].v)))) {
         var endV = inVolta && (bar.re || b === song.bars.length - 1 || (song.bars[b + 1] && song.bars[b + 1].v));
@@ -227,12 +258,24 @@
         }
       }
       if (!meterId) meterId = '4/4';
-      meter = METERS[meterId]; var base = meter.beats * meter.sub, six = div / 4, fine = false;
-      raw.forEach(function (r) { var fp = r.start / six, fc = Math.round(fp); if (Math.abs(fp - fc) > 0.01) snapped++; r.fc = fc; if (fc % 2) fine = true; });
-      bar.n = fine ? base * 2 : base;
+      meter = METERS[meterId]; var base = meter.beats * meter.sub, sub = meter.sub;
+      /* 每一拍找「放得下這一拍所有音的最少等分數」。都放不下（五連音之類）就擠進十六分音符的格子 */
+      var beatLen = div * (sub === 3 ? 1.5 : 1), order = sub === 3 ? [3, 6, 2, 4, 9] : [2, 4, 3, 6], ks = [], bi;
+      raw.forEach(function (r) { r.beat = Math.floor(r.start / beatLen + 1e-6); r.frac = (r.start - r.beat * beatLen) / beatLen; });
+      for (bi = 0; bi < meter.beats; bi++) {
+        var mine = raw.filter(function (r) { return r.beat === bi; }), pick = 0;
+        for (var oi = 0; oi < order.length && !pick; oi++) if (mine.every(function (r) { var x = r.frac * order[oi]; return Math.abs(x - Math.round(x)) < 0.02; })) pick = order[oi];
+        if (!pick) { pick = sub * 2; mine.forEach(function (r) { var x = r.frac * pick; if (Math.abs(x - Math.round(x)) >= 0.02) snapped++; }); }
+        ks.push(pick);
+      }
+      var per = ks.reduce(function (a, x) { return a * x / gcd(a, x); }, 1);
+      if (ks.every(function (x) { return x === sub; })) per = sub;
+      else if (ks.every(function (x) { return x === sub || x === sub * 2; })) per = sub * 2;
+      else bar.d = ks;
+      bar.n = meter.beats * per;
       raw.forEach(function (r) {
-        var c = fine ? r.fc : r.fc / 2;
-        if (c < 0 || c >= bar.n) { dropped++; return; }
+        if (r.beat < 0 || r.beat >= meter.beats) { dropped++; return; }
+        var k = ks[r.beat], c = r.beat * per + Math.min(k - 1, Math.round(r.frac * k)) * (per / k);
         var key = c + ',' + r.s; if (bar.c[key]) return;           /* 同一格同一弦只留第一個 */
         bar.c[key] = r.v + r.m;
         if (r.roll) rolls[c] = (rolls[c] || '') + r.s;
@@ -254,7 +297,7 @@
 
     if (badMeter) notes.push('拍號 ' + badMeter + ' 還不支援，當成 4/4 匯入，小節裡放不下的音被丟掉了');
     if (meterChange) notes.push('曲子中途有換拍號，這裡整首只能用一種拍號，後面的小節可能對不上');
-    if (snapped) notes.push(snapped + ' 個音不在八分或十六分音符的格子上（例如三連音），移到最近的格子');
+    if (snapped) notes.push(snapped + ' 個音的節奏這裡還放不下（例如五連音、三十二分音符），移到最近的十六分音符格子');
     if (grace) notes.push(grace + ' 個裝飾音沒有匯入');
     if (dropped) notes.push(dropped + ' 個音放不進格子或六條弦，沒有匯入');
     return { song: song, notes: notes };
