@@ -8,6 +8,7 @@
  *                                                    滑音是那條還在響的弦直接滑到新的音高。那條弦已經沒在響就當成一般撥弦
  *   Guitar.sound.ringing(弦, 延遲)                    那條弦到時候還在響嗎（連音用：還在響就不重撥）
  *   Guitar.sound.thud(midi, 延遲, 弦)                 悶音。給了弦，也會止住那條弦
+ *   Guitar.sound.knock(延遲)                          擊板：手敲在琴身上的一聲。不會止住弦，正在響的音照樣響
  *   Guitar.sound.tick(延遲, 是否重拍)                  節拍器
  *   Guitar.sound.hush()                              所有還在響、或已經排好還沒響的聲音很快淡掉（按停止時用）
  *   Guitar.sound.now()                               聲音的時鐘（秒）。要排在時間 T 的音，延遲就給 T - now()
@@ -25,7 +26,7 @@
   function hz(m) { return 440 * Math.pow(2, (m - 69) / 12); }
 
   /* ---------- 聲音 ---------- */
-  var ctx = null, master = null;
+  var ctx = null, master = null, punch = null;       /* punch：不經過壓縮器、直接到最後一關的入口（擊板用） */
   var voices = [null, null, null, null, null, null];  /* 每條弦現在響著（或已經排好要響）的那個音 */
   var live = [];                                     /* 所有還沒結束的聲音，按停止時一起淡掉 */
   var bufs = {};                                     /* 算好的弦聲。key 是音高，搥勾用的軟起音後面加 s */
@@ -34,7 +35,7 @@
   function build() {
     var AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return false;
-    ctx = new AC(); bufs = {}; voices = [null, null, null, null, null, null]; live = [];
+    ctx = new AC(); bufs = {}; hiss = null; voices = [null, null, null, null, null, null]; live = [];
     master = ctx.createGain(); master.gain.value = 0.8;
     /* 琴身：低頻共鳴多一點、太亮的高頻收一點 */
     var body = ctx.createBiquadFilter(); body.type = 'peaking'; body.frequency.value = 110; body.Q.value = 1.1; body.gain.value = 3;
@@ -44,6 +45,7 @@
     comp.threshold.value = -20; comp.knee.value = 8; comp.ratio.value = 4; comp.attack.value = 0.003; comp.release.value = 0.2;
     limit.threshold.value = -4; limit.knee.value = 0; limit.ratio.value = 20; limit.attack.value = 0.001; limit.release.value = 0.1;
     master.connect(body); body.connect(air); air.connect(comp); comp.connect(limit); limit.connect(ctx.destination);
+    punch = limit;
     /* 一點點房間的殘響，音和音之間不會乾乾地斷開 */
     var rev = ctx.createConvolver(), wet = ctx.createGain(); rev.buffer = room(); wet.gain.value = 0.16;
     air.connect(rev); rev.connect(wet); wet.connect(comp);
@@ -178,7 +180,7 @@
     });
   }
   /* 撥一下就停的聲音（悶音、節拍器）也要記著，按停止時才停得掉 */
-  function blip(o, head, g, t, len) { head.connect(g); g.connect(master); o.start(t); o.stop(t + len); track(o, g, t + len, null); }
+  function blip(o, head, g, t, len, dest) { head.connect(g); g.connect(dest || master); o.start(t); o.stop(t + len); track(o, g, t + len, null); }
   /* 悶音：很短、很悶的一下，順便止住那條弦 */
   function thud(m, delay, s) {
     later(function () {
@@ -188,6 +190,33 @@
       lp.type = 'lowpass'; lp.frequency.value = 500;
       g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.3, t + 0.005); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
       o.connect(lp); blip(o, lp, g, t, 0.1);
+    });
+  }
+  /* 擊板：琴身的共鳴（一低一高兩個很快掉下去的音）加上手碰到面板那一下很短的雜訊。
+     不走壓縮器（接到 punch）：走的話這一下會把同時在響的弦壓小，聽起來反而像聲音凹下去，不像敲了一下 */
+  var hiss = null;
+  function noise() {
+    if (hiss) return hiss;
+    var len = Math.floor(ctx.sampleRate * 0.08), d, seed = 4649;
+    hiss = ctx.createBuffer(1, len, ctx.sampleRate); d = hiss.getChannelData(0);
+    for (var i = 0; i < len; i++) { seed = (seed * 16807) % 2147483647; d[i] = seed / 1073741823.5 - 1; }
+    return hiss;
+  }
+  function knock(delay) {
+    later(function () {
+      var t = ctx.currentTime + (delay || 0);
+      /* [開始的頻率, 結束的頻率, 音量, 消失的快慢（秒，越小越快）, 波形]：低的是琴身的「咚」，高的是面板的「叩」 */
+      [[105, 85, 0.3, 0.035, 'sine'], [270, 215, 0.4, 0.02, 'triangle']].forEach(function (b) {
+        var o = ctx.createOscillator(), g = ctx.createGain();
+        o.type = b[4]; o.frequency.setValueAtTime(b[0], t); o.frequency.exponentialRampToValueAtTime(b[1], t + b[3] * 3);
+        g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(b[2], t + 0.002); g.gain.setTargetAtTime(0, t + 0.002, b[3]);
+        blip(o, o, g, t, b[3] * 8, punch);
+      });
+      /* 手碰到面板那一下：很短的雜訊 */
+      var n = ctx.createBufferSource(), bp = ctx.createBiquadFilter(), g2 = ctx.createGain();
+      n.buffer = noise(); bp.type = 'bandpass'; bp.frequency.value = 2500; bp.Q.value = 0.7;
+      g2.gain.setValueAtTime(0, t); g2.gain.linearRampToValueAtTime(1, t + 0.001); g2.gain.setTargetAtTime(0, t + 0.001, 0.01);
+      n.connect(bp); blip(n, bp, g2, t, 0.075, punch);
     });
   }
   function tick(delay, accent) {
@@ -208,5 +237,5 @@
   function now() { return ctx ? ctx.currentTime : 0; }
   function prepare(list) { if (ctx) list.forEach(function (m) { strand(m, false); }); }
 
-  window.Guitar = { midi: midi, sound: { pluck: pluck, slur: slur, ringing: ringing, thud: thud, tick: tick, hush: hush, now: now, prepare: prepare, ready: ready } };
+  window.Guitar = { midi: midi, sound: { pluck: pluck, slur: slur, ringing: ringing, thud: thud, knock: knock, tick: tick, hush: hush, now: now, prepare: prepare, ready: ready } };
 })();

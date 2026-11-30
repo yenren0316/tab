@@ -14,6 +14,10 @@
  * 所以來回一趟，格數、弦、記號會一樣，但別的軟體打的譜裡跟時值有關的細節（三連音、裝飾音、多聲部）會被簡化。
  * 移調夾（song.capo）寫在 <staff-details> 的 <capo>。格數和 <pitch> 都是從移調夾算起（跟大部分吉他譜「和弦、六線譜都相對於移調夾」一樣）。
  * 一個音可以同時是連結線的後半（~）和搥弦／勾弦／滑音的起點（例如 '5~p'），兩個都會寫出去、讀回來。
+ * 調弦（song.tuning）寫在 <staff-tuning>，<pitch> 照調弦算。
+ * 擊板（小節的 k）寫成那一格第一個音 <technical> 裡的 <golpe/>。那一格沒有音的時候，放一個第 6 弦的悶音來帶它，前面加 <?tab-knock?>：
+ * 別的軟體會看到一個有擊板記號的悶音；我們自己匯入時看到 <?tab-knock?> 就只記擊板、不留那個悶音。
+ * 還帶不進來的：泛音（當成一般按弦的音）、刷弦方向。匯入時會算出數量放進 notes 告訴使用者。
  */
 (function () {
   'use strict';
@@ -51,12 +55,13 @@
       }
     });
 
+    var open = Array.isArray(song.tuning) && song.tuning.length === 6 ? song.tuning : OPEN;
     function noteXml(o) {
-      /* o：{ rest, cont, chord, s, f, mute, dur（格）, kind, tm（連音）, tieStart, tieStop, mark, inc, roll, hold } */
-      var x = '      ' + (o.cont ? '<?tab-cont?>' : '') + '<note>';
+      /* o：{ rest, cont, carrier, chord, s, f, mute, dur（格）, kind, tm（連音）, tieStart, tieStop, mark, inc, roll, hold, knock } */
+      var x = '      ' + (o.cont ? '<?tab-cont?>' : '') + (o.carrier ? '<?tab-knock?>' : '') + '<note>';
       if (o.rest) x += '<rest/>';
       else {
-        var m = OPEN[o.s] + o.f, st = STEPS[m % 12];
+        var m = open[o.s] + o.f, st = STEPS[m % 12];
         if (o.chord) x += '<chord/>';
         x += '<pitch><step>' + st[0] + '</step>' + (st[1] ? '<alter>1</alter>' : '') + '<octave>' + (Math.floor(m / 12) - 1) + '</octave></pitch>';
       }
@@ -79,6 +84,7 @@
       if (o.inc === 'p') t += '<pull-off type="stop" number="1"/>';
       if (o.mark === 'h') t += '<hammer-on type="start" number="1">H</hammer-on>';
       if (o.mark === 'p') t += '<pull-off type="start" number="1">P</pull-off>';
+      if (o.knock) t += '<golpe/>';
       n += '<technical>' + t + '</technical>';
       if (o.roll) n += '<arpeggiate/>';
       if (o.hold) n += '<fermata/>';
@@ -94,13 +100,13 @@
 
     var inVolta = false;
     song.bars.forEach(function (bar, b) {
-      var r = bar.r || {}, hold = bar.h || {}, f = bar.f || {}, per = bar.n / meter.beats, colT = barT / bar.n;
+      var r = bar.r || {}, hold = bar.h || {}, f = bar.f || {}, kn = bar.k || {}, per = bar.n / meter.beats, colT = barT / bar.n;
       out += '    <measure number="' + (b + 1) + '">\n';
       if (b === 0) {
         out += '      <attributes><divisions>' + Q + '</divisions><key><fifths>0</fifths></key>' +
           '<time><beats>' + (compound ? meter.beats * 3 : meter.beats) + '</beats><beat-type>' + (compound ? 8 : 4) + '</beat-type></time>' +
           '<clef><sign>TAB</sign><line>5</line></clef><staff-details><staff-lines>6</staff-lines>' +
-          [['E', 2], ['A', 2], ['D', 3], ['G', 3], ['B', 3], ['E', 4]].map(function (t, i) { return '<staff-tuning line="' + (i + 1) + '"><tuning-step>' + t[0] + '</tuning-step><tuning-octave>' + t[1] + '</tuning-octave></staff-tuning>'; }).join('') +
+          [5, 4, 3, 2, 1, 0].map(function (sn, i) { var tn = open[sn], ts = STEPS[tn % 12]; return '<staff-tuning line="' + (i + 1) + '"><tuning-step>' + ts[0] + '</tuning-step>' + (ts[1] ? '<tuning-alter>1</tuning-alter>' : '') + '<tuning-octave>' + (Math.floor(tn / 12) - 1) + '</tuning-octave></staff-tuning>'; }).join('') +
           (song.capo ? '<capo>' + song.capo + '</capo>' : '') +
           '</staff-details></attributes>\n';
         var qpm = Math.round(song.bpm * (compound ? 1.5 : 1));
@@ -112,20 +118,22 @@
       }
       if (bar.tag) out += words(bar.tag, 'above');
 
-      var has = function (c) { for (var s = 0; s < 6; s++) if (parseCell(bar.c[c + ',' + s])) return true; return false; };
+      var has = function (c) { if (kn[c]) return true; for (var s = 0; s < 6; s++) if (parseCell(bar.c[c + ',' + s])) return true; return false; };   /* 只有擊板的格子也要寫出去 */
       /* 一格（或一個和弦）寫成幾個 <note>。ps 是長度拆出來的幾段，tm 是連音 */
       function emit(c, ps, tm) {
         if (f[c]) out += words(f[c].split('').join(' '), 'below');
         var mem = r[c] ? (r[c] === 1 || r[c] === true ? '012345' : String(r[c])) : '';
         var notes = [];
         for (var s = 5; s >= 0; s--) { var q = parseCell(bar.c[c + ',' + s]); if (q) notes.push({ s: s, q: q, key: b + ':' + c + ':' + s }); }
+        var carrier = !notes.length;                    /* 只有擊板、沒有音：放一個悶音帶著它 */
+        if (carrier) notes.push({ s: 5, q: { v: 'x', t: '', m: '' }, key: '' });
         var ring = notes.filter(function (nt) { return nt.q.v !== 'x'; });   /* 悶音不延續：後面幾段只留有音高的音，都沒有就放休止符 */
         ps.forEach(function (k, pi) {
           var firstP = pi === 0, lastP = pi === ps.length - 1, list = firstP ? notes : ring;
           if (!list.length) { out += noteXml({ rest: true, dur: k[0], kind: k, tm: tm }); return; }
           list.forEach(function (nt, ni) {
             var mute = nt.q.v === 'x';
-            out += noteXml({ cont: !firstP, chord: ni > 0, s: nt.s, f: mute ? 0 : Number(nt.q.v), mute: mute, dur: k[0], kind: k, tm: tm,
+            out += noteXml({ cont: !firstP, carrier: carrier, knock: firstP && ni === 0 && !!kn[c], chord: ni > 0, s: nt.s, f: mute ? 0 : Number(nt.q.v), mute: mute, dur: k[0], kind: k, tm: tm,
               tieStop: !firstP || !!nt.q.t, tieStart: !mute && (!lastP || !!tieOut[nt.key]),
               mark: lastP || mute ? nt.q.m : '', inc: firstP ? incoming[nt.key] : '',
               roll: firstP && mem.indexOf(nt.s) >= 0, hold: (lastP || mute) && !!hold[c] });
@@ -197,15 +205,24 @@
     /* 移調夾：格數本來就是從移調夾算起，記下夾在第幾格，播放時才會升高 */
     var capoEl = deep(part, 'capo')[0], capo = capoEl ? Math.round(Number(capoEl.textContent)) : 0;
     if (capo >= 1 && capo <= 12) song.capo = capo;
+    /* 調弦：<staff-tuning line="1"> 是第 6 弦。六條都讀得到、又不是標準調弦才記 */
+    var open = OPEN, tun = [], tunEls = deep(part, 'staff-tuning');
+    for (i = 0; i < tunEls.length && i < 6; i++) {
+      var ln = Number(tunEls[i].getAttribute('line')), tm0 = (Number(txt(tunEls[i], 'tuning-octave')) + 1) * 12 + STEP_PC[txt(tunEls[i], 'tuning-step')] + (Number(txt(tunEls[i], 'tuning-alter')) || 0);
+      if (ln >= 1 && ln <= 6 && tm0 >= 20 && tm0 <= 90) tun[6 - ln] = tm0;
+    }
+    if (tun.length === 6 && [0, 1, 2, 3, 4, 5].every(function (k) { return tun[k] === Math.round(tun[k]); })) { open = tun; if (tun.join() !== OPEN.join()) song.tuning = tun; }
+    var harm = 0, strum = 0, xmark = 0;
     var grace = 0, snapped = 0, dropped = 0, badMeter = '', meterChange = false, pendingVolta = '';
     kids(part, 'measure').forEach(function (ms, mi) {
-      var pos = 0, lastStart = 0, raw = [], bar = { n: 8, tag: '', c: {} }, rolls = {}, holds = {};
-      var cont = false;
+      var pos = 0, lastStart = 0, raw = [], bar = { n: 8, tag: '', c: {} }, rolls = {}, holds = {}, knocks = {};
+      var cont = false, onlyKnock = false;
       for (var j = 0; j < ms.childNodes.length; j++) {
         var el = ms.childNodes[j];
         if (el.nodeType === 7 && el.target === 'tab-cont') { cont = true; continue; }
+        if (el.nodeType === 7 && el.target === 'tab-knock') { onlyKnock = true; continue; }
         if (el.nodeType !== 1) continue;
-        var nm = el.localName, isCont = cont && nm === 'note'; cont = false;
+        var nm = el.localName, isCont = cont && nm === 'note', isCarrier = onlyKnock && nm === 'note'; cont = false; onlyKnock = false;
         if (nm === 'attributes') {
           if (txt(el, 'divisions')) div = Number(txt(el, 'divisions')) || 1;
           var tm = kid(el, 'time');
@@ -242,7 +259,7 @@
             var p = kid(el, 'pitch'); if (!p) continue;
             var m = (Number(txt(p, 'octave')) + 1) * 12 + STEP_PC[txt(p, 'step')] + (Number(txt(p, 'alter')) || 0) + octShift * 12 + chrom;
             s = -1; f = 99;
-            for (var k = 0; k < 6; k++) { var ff = m - OPEN[k]; if (ff >= 0 && ff < f) { f = ff; s = k; } }
+            for (var k = 0; k < 6; k++) { var ff = m - open[k]; if (ff >= 0 && ff < f) { f = ff; s = k; } }
             if (s < 0) { dropped++; continue; }
           }
           if (!(s >= 0 && s < 6) || !(f >= 0 && f <= 24)) { dropped++; continue; }
@@ -253,6 +270,10 @@
           else if (tech && [].some.call(kids(tech, 'pull-off'), function (t) { return t.getAttribute('type') === 'start'; })) mark = 'p';
           else if ([].some.call(deep(el, 'slide'), function (t) { return t.getAttribute('type') === 'start'; })) mark = '/';
           var head = txt(el, 'notehead');
+          if (deep(el, 'harmonic').length) harm++;
+          if (tech && (kid(tech, 'up-bow') || kid(tech, 'down-bow'))) strum++;
+          if (head === 'x' && (tie || mark)) xmark++;
+          if (isCarrier) { raw.push({ start: start, s: -1, knock: true, hold: deep(el, 'fermata').length > 0 }); continue; }   /* 我們自己放來帶擊板的悶音：只記擊板（和延長） */
           if (isCont) {   /* 我們自己拆出來的接續段：記號和延長記回前面那個音，這一段不另外算一個音 */
             for (var h2 = raw.length - 1; h2 >= 0; h2--) if (raw[h2].s === s && raw[h2].start < start) {
               if (mark) raw[h2].m = mark;
@@ -261,7 +282,7 @@
             }
             continue;
           }
-          raw.push({ start: start, s: s, v: head === 'x' ? 'x' : String(f), t: head === 'x' ? '' : tie, m: head === 'x' ? '' : mark, roll: deep(el, 'arpeggiate').length > 0, hold: deep(el, 'fermata').length > 0 });
+          raw.push({ start: start, s: s, v: head === 'x' ? 'x' : String(f), t: head === 'x' ? '' : tie, m: head === 'x' ? '' : mark, roll: deep(el, 'arpeggiate').length > 0, hold: deep(el, 'fermata').length > 0, knock: !!(tech && kid(tech, 'golpe')) });
         }
       }
       if (!meterId) meterId = '4/4';
@@ -283,6 +304,8 @@
       raw.forEach(function (r) {
         if (r.beat < 0 || r.beat >= meter.beats) { dropped++; return; }
         var k = ks[r.beat], c = r.beat * per + Math.min(k - 1, Math.round(r.frac * k)) * (per / k);
+        if (r.knock) knocks[c] = 1;
+        if (r.s < 0) { if (r.hold) holds[c] = 1; return; }         /* 只有擊板的格子 */
         var key = c + ',' + r.s; if (bar.c[key]) return;           /* 同一格同一弦只留第一個 */
         bar.c[key] = r.v + r.t + r.m;
         if (r.roll) rolls[c] = (rolls[c] || '') + r.s;
@@ -290,6 +313,7 @@
       });
       Object.keys(rolls).forEach(function (c) { (bar.r || (bar.r = {}))[c] = rolls[c].split('').sort().join(''); });
       if (Object.keys(holds).length) bar.h = holds;
+      if (Object.keys(knocks).length) bar.k = knocks;
       song.bars.push(bar);
     });
     if (!song.bars.length) throw new Error('empty');
@@ -306,6 +330,9 @@
     if (meterChange) notes.push('曲子中途有換拍號，這裡整首只能用一種拍號，後面的小節可能對不上');
     if (snapped) notes.push(snapped + ' 個音的節奏這裡還放不下（例如五連音、六十四分音符），移到最近的十六分音符格子');
     if (grace) notes.push(grace + ' 個裝飾音沒有匯入');
+    if (harm) notes.push(harm + ' 個泛音當成一般按弦的音匯入（這裡還不支援泛音，聽起來的音高和音色會跟原本不一樣）');
+    if (strum) notes.push(strum + ' 個刷弦方向（上刷、下刷）沒有匯入');
+    if (xmark) notes.push(xmark + ' 個悶音上的搥弦、勾弦、滑音或連結線沒有匯入（悶音不能加記號）');
     if (dropped) notes.push(dropped + ' 個音放不進格子或六條弦，沒有匯入');
     return { song: song, notes: notes };
   }
