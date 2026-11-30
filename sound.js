@@ -1,9 +1,21 @@
 /*
- * 六線譜：發聲（撥弦、悶音、拍點）
+ * 六線譜：發聲（撥弦、搥勾滑、悶音、拍點）
  *
- *   Guitar.midi(弦 0–5, 格)                 第 1 弦是 0
- *   Guitar.sound.pluck(midi, 延遲秒數, 力度) / thud(midi, 延遲) / tick(延遲, 是否重拍)
- *   Guitar.sound.ready()                    回傳 Promise。要播一串音之前先等它，不然手機上第一個音會沒聲音
+ *   Guitar.midi(弦 0–5, 格)                         第 1 弦是 0
+ *   Guitar.sound.pluck(midi, 延遲秒數, 力度, 弦)       撥弦。給了弦，那條弦上還在響的音會被這個音接掉（一條弦一次只響一個音）
+ *   Guitar.sound.slur(midi, 延遲, 弦, 'h'|'p'|'/', 力度) 搥弦、勾弦、滑音的目標音，不重撥：
+ *                                                    搥勾是左手把弦敲響或勾響（起音軟、跟前一個音緊緊接著），
+ *                                                    滑音是那條還在響的弦直接滑到新的音高。那條弦已經沒在響就當成一般撥弦
+ *   Guitar.sound.ringing(弦, 延遲)                    那條弦到時候還在響嗎（連音用：還在響就不重撥）
+ *   Guitar.sound.thud(midi, 延遲, 弦)                 悶音。給了弦，也會止住那條弦
+ *   Guitar.sound.tick(延遲, 是否重拍)                  節拍器
+ *   Guitar.sound.hush()                              所有還在響、或已經排好還沒響的聲音很快淡掉（按停止時用）
+ *   Guitar.sound.now()                               聲音的時鐘（秒）。要排在時間 T 的音，延遲就給 T - now()
+ *   Guitar.sound.prepare([midi, …])                  先把這些音高的弦聲算好（開始播之前用，第一個和弦才不會因為邊算邊排而晚到）
+ *   Guitar.sound.ready()                             回傳 Promise<能不能播>。要播一串音之前先等它，不然手機上第一個音會沒聲音
+ *
+ * 音色用 Karplus-Strong（模擬一條弦來回振動、慢慢變弱）：每個音高第一次用到時先算好一段幾秒長的聲音存起來，之後直接播。
+ * 每個音會一直響到自然消失，或同一條弦彈了下一個音、打了悶音、按了停止為止，所以音和音之間是連著的。
  */
 (function () {
   'use strict';
@@ -14,67 +26,187 @@
 
   /* ---------- 聲音 ---------- */
   var ctx = null, master = null;
-  function newMaster() {
-    master = ctx.createGain(); master.gain.value = 0.9;
-    var comp = ctx.createDynamicsCompressor(); master.connect(comp); comp.connect(ctx.destination);
+  var voices = [null, null, null, null, null, null];  /* 每條弦現在響著（或已經排好要響）的那個音 */
+  var live = [];                                     /* 所有還沒結束的聲音，按停止時一起淡掉 */
+  var bufs = {};                                     /* 算好的弦聲。key 是音高，搥勾用的軟起音後面加 s */
+
+  function quiet(p) { if (p && p.catch) p.catch(function () {}); }
+  function build() {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return false;
+    ctx = new AC(); bufs = {}; voices = [null, null, null, null, null, null]; live = [];
+    master = ctx.createGain(); master.gain.value = 0.8;
+    /* 琴身：低頻共鳴多一點、太亮的高頻收一點 */
+    var body = ctx.createBiquadFilter(); body.type = 'peaking'; body.frequency.value = 110; body.Q.value = 1.1; body.gain.value = 3;
+    var air = ctx.createBiquadFilter(); air.type = 'highshelf'; air.frequency.value = 5000; air.gain.value = -4;
+    /* 很多弦一起響的時候不要破音：先輕輕壓一下，最後再擋住尖峰 */
+    var comp = ctx.createDynamicsCompressor(), limit = ctx.createDynamicsCompressor();
+    comp.threshold.value = -20; comp.knee.value = 8; comp.ratio.value = 4; comp.attack.value = 0.003; comp.release.value = 0.2;
+    limit.threshold.value = -4; limit.knee.value = 0; limit.ratio.value = 20; limit.attack.value = 0.001; limit.release.value = 0.1;
+    master.connect(body); body.connect(air); air.connect(comp); comp.connect(limit); limit.connect(ctx.destination);
+    /* 一點點房間的殘響，音和音之間不會乾乾地斷開 */
+    var rev = ctx.createConvolver(), wet = ctx.createGain(); rev.buffer = room(); wet.gain.value = 0.16;
+    air.connect(rev); rev.connect(wet); wet.connect(comp);
+    return true;
+  }
+  /* 殘響：兩聲道、1.4 秒、越後面越悶的雜訊 */
+  function room() {
+    var sr = ctx.sampleRate, len = Math.floor(sr * 1.4), b = ctx.createBuffer(2, len, sr);
+    for (var ch = 0; ch < 2; ch++) {
+      var d = b.getChannelData(ch), seed = ch ? 7919 : 104729, lp = 0;
+      for (var i = 0; i < len; i++) {
+        var t = i / sr; seed = (seed * 16807) % 2147483647;
+        lp += (seed / 1073741823.5 - 1 - lp) * (0.75 - 0.5 * t / 1.4);
+        d[i] = lp * Math.exp(-t * 4.2) * Math.min(1, i / (sr * 0.012));
+      }
+    }
+    return b;
   }
   function audio() {
-    if (!ctx) {
-      var AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return null;
-      ctx = new AC(); newMaster();
-    }
-    if (ctx.state === 'suspended') ctx.resume();
+    if (!ctx && !build()) return null;
+    if (ctx.state !== 'running' && ctx.state !== 'closed') quiet(ctx.resume());
     return ctx;
   }
   /* 聲音真的開始跑了才算好。手機上第一次按的時候 AudioContext 還在暫停，resume 要等一下才生效；
-     在那之前排進去的音會被吃掉（第一個音沒聲音），所以要播一串音之前先等這個 */
+     在那之前排進去的音會被吃掉（第一個音沒聲音），所以要播一串音之前先等這個。
+     iPhone 被別的 App、來電打斷之後，有時候怎麼叫都叫不醒：等 1.5 秒還不行就丟掉，回傳 false，
+     下一次按的時候會重新建一個（要在使用者按下去的那一刻建，手機才肯讓它出聲） */
   function ready() {
     if (!audio()) return Promise.resolve(false);
     if (ctx.state === 'running') return Promise.resolve(true);
-    return Promise.resolve(ctx.resume()).then(function () { return true; }, function () { return true; });
+    var c = ctx;
+    return new Promise(function (done) {
+      var over = false;
+      function end(ok) { if (!over) { over = true; done(ok); } }
+      function stuck() {
+        if (over) return;
+        if (c === ctx) { try { quiet(c.close()); } catch (e) {} ctx = null; }
+        end(false);
+      }
+      Promise.resolve(c.resume()).then(function () { end(true); }, stuck);
+      setTimeout(function () { if (c.state !== 'running') stuck(); }, 1500);
+    });
   }
-  /* 單獨點一個音時也一樣：還沒開始跑就等好了再發聲 */
-  function whenRunning(fn, retried) {
-    if (!audio()) return false;
-    if (ctx.state === 'running' || retried) return true;
-    ready().then(fn);
-    return false;
+  /* 從背景回來時叫醒一次（被打斷時 iPhone 會停在 interrupted） */
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && ctx && ctx.state !== 'running' && ctx.state !== 'closed') quiet(ctx.resume());
+  });
+  /* 單獨點一個音時：聲音已經在跑就直接發聲，還沒就等好了再發 */
+  function later(fn) {
+    if (!audio()) return;
+    if (ctx.state === 'running') fn(); else ready().then(function (ok) { if (ok && ctx) fn(); });
   }
-  /* 撥弦：三角波加一點鋸齒波，低通濾波器往下掃 */
-  function pluck(m, delay, vel, retried) {
-    if (!whenRunning(function () { pluck(m, delay, vel, true); }, retried)) return;
-    var t = ctx.currentTime + (delay || 0), f = hz(m), peak = 0.26 * (vel || 0.75);
-    var o1 = ctx.createOscillator(), o2 = ctx.createOscillator(), g2 = ctx.createGain(), lp = ctx.createBiquadFilter(), g = ctx.createGain();
-    o1.type = 'triangle'; o1.frequency.value = f;
-    o2.type = 'sawtooth'; o2.frequency.value = f; o2.detune.value = 3.5; g2.gain.value = 0.28;
-    lp.type = 'lowpass'; lp.Q.value = 1.2;
-    lp.frequency.setValueAtTime(Math.min(4200, f * 6.5), t);
-    lp.frequency.exponentialRampToValueAtTime(Math.max(380, f * 1.4), t + 0.65);
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.linearRampToValueAtTime(peak, t + 0.008);
-    g.gain.exponentialRampToValueAtTime(peak * 0.42, t + 0.18);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 1.5);
-    o1.connect(lp); o2.connect(g2); g2.connect(lp); lp.connect(g); g.connect(master);
-    o1.start(t); o2.start(t); o1.stop(t + 1.55); o2.stop(t + 1.55);
-  }
-  function click(t, accent) {
-    var o = ctx.createOscillator(), g = ctx.createGain();
-    o.frequency.value = accent ? 1320 : 880;
-    g.gain.setValueAtTime(accent ? 0.2 : 0.11, t);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.05);
-    o.connect(g); g.connect(master); o.start(t); o.stop(t + 0.06);
-  }
-  /* 悶音：很短、很悶的一下 */
-  function thud(m, delay, retried) {
-    if (!whenRunning(function () { thud(m, delay, true); }, retried)) return;
-    var t = ctx.currentTime + (delay || 0), o = ctx.createOscillator(), lp = ctx.createBiquadFilter(), g = ctx.createGain();
-    o.type = 'triangle'; o.frequency.value = hz(m);
-    lp.type = 'lowpass'; lp.frequency.value = 500;
-    g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.3, t + 0.005); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
-    o.connect(lp); lp.connect(g); g.connect(master); o.start(t); o.stop(t + 0.1);
-  }
-  function tick(delay, accent, retried) { if (whenRunning(function () { tick(delay, accent, true); }, retried)) click(ctx.currentTime + (delay || 0) + 0.005, accent); }
 
-  window.Guitar = { midi: midi, sound: { pluck: pluck, thud: thud, tick: tick, ready: ready } };
+  /* ---------- 弦聲（Karplus-Strong） ----------
+     一段雜訊在「一個週期長」的迴路裡一直繞，每繞一圈經過一次低通、變弱一點，就會變成越來越圓、越來越小聲的弦聲。
+     迴路總長 = 延遲 N 個樣本 + 低通的 S 個樣本 + 全通濾波器的 d 個樣本，剛好等於一個週期，音才會準 */
+  var SR = 32000;                                                   /* 吉他用不到更高的頻率，省記憶體 */
+  function decay(m) { return 7 * Math.pow(2, -(m - 40) / 28); }     /* 降 60 dB 要幾秒：第 6 弦空弦 7 秒，越高越短 */
+  function strand(m, soft) {
+    var key = m + (soft ? 's' : '');
+    if (bufs[key]) return bufs[key];
+    var f = hz(m), t60 = decay(m), len = Math.floor(SR * (Math.min(4.5, t60 * 0.9) + 0.1));
+    var b = ctx.createBuffer(1, len, SR), out = b.getChannelData(0), i;
+    /* 每繞一圈基音要剩 g 倍，t60 秒後才會剛好降 60 dB。低通（S = 0.5 時是兩點平均）本身也會吃掉一點基音：
+       吃得比 g 少就用 rho 補足；高音吃得太多就把 S 調小（高頻衰減慢一點），不然高音一下就沒了 */
+    var w = 2 * Math.PI * f / SR, g = Math.pow(0.001, 1 / (t60 * f)), x = (1 - g * g) / (2 * (1 - Math.cos(w)));
+    var S = x < 0.25 ? (1 - Math.sqrt(1 - 4 * x)) / 2 : 0.5;
+    var H = Math.sqrt(1 - 2 * S * (1 - S) * (1 - Math.cos(w))), rho = Math.min(1, g / H);
+    var p = SR / f, N = Math.floor(p - S - 0.1), d = p - S - N, C = (1 - d) / (1 + d);
+    /* 激發：一個週期長的波形，放進迴路當作弦剛被撥開的樣子。第 k 個泛音的大小照「在離琴橋 1/7 的地方撥」算：
+       sin(kπ/7) / k^1.5（軟起音用 k^2.2，比較悶），相位隨機。不用純雜訊，因為雜訊的基音大小每個音高都不一樣，旋律會忽大忽小；
+       這樣算每個音高的基音都一樣大 */
+    var dl = new Float32Array(N), K = Math.floor(N / 2), pw = soft ? 2.2 : 1.5, amp = [], ph = [], seed = m * 977 + (soft ? 31 : 1), j;
+    for (j = 1; j <= K; j++) { seed = (seed * 16807) % 2147483647; amp[j] = Math.sin(j * Math.PI / 7) / Math.pow(j, pw) / Math.sin(Math.PI / 7); ph[j] = seed / 2147483647 * 2 * Math.PI; }
+    for (i = 0; i < N; i++) { var e = 0; for (j = 1; j <= K; j++) e += amp[j] * Math.sin(2 * Math.PI * j * i / N + ph[j]); dl[i] = e; }
+    /* 繞迴路。最後 0.25 秒淡出，避免聲音檔結束的地方喀一聲 */
+    var k = 0, prev = 0, ax = 0, ay = 0, fade = Math.floor(SR * 0.25);
+    for (i = 0; i < len; i++) {
+      var v = dl[k], l = (1 - S) * v + S * prev, y = C * l + ax - C * ay;
+      prev = v; ax = l; ay = y; dl[k] = y * rho; if (++k === N) k = 0;
+      out[i] = i > len - fade ? v * (len - i) / fade : v;
+    }
+    bufs[key] = b;
+    return b;
+  }
+
+  /* ---------- 每條弦的音 ---------- */
+  function track(src, g, end, s) {
+    var v = { src: src, g: g, end: end, s: s, cut: null };
+    live.push(v);
+    src.onended = function () { var i = live.indexOf(v); if (i >= 0) live.splice(i, 1); if (s != null && voices[s] === v) voices[s] = null; };
+    return v;
+  }
+  /* 讓一個聲音從 t 開始淡掉（tc 越小停得越快）。還沒開始響的，會直接不響 */
+  function damp(v, t, tc) {
+    if (v.cut !== null && v.cut <= t) return;
+    v.cut = t; v.end = Math.min(v.end, t + tc * 4);
+    v.g.gain.cancelScheduledValues(t); v.g.gain.setTargetAtTime(0, t, tc);
+    try { v.src.stop(t + tc * 8); } catch (e) {}
+  }
+  function free(s, t, tc) { if (s == null) return; var v = voices[s]; voices[s] = null; if (v) damp(v, t, tc); }
+  function voice(m, t, vel, s, soft) {
+    var b = strand(m, soft), src = ctx.createBufferSource(), g = ctx.createGain(), peak = 0.08 * (vel == null ? 0.75 : vel);
+    src.buffer = b;
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(peak, t + (soft ? 0.012 : 0.002));
+    src.connect(g); g.connect(master); src.start(t);
+    var v = track(src, g, t + b.duration, s);
+    v.m = m; v.rate = 1; v.at = t;
+    if (s != null) voices[s] = v;
+    return v;
+  }
+  function pluckAt(t, m, vel, s) { free(s, t, 0.012); voice(m, t, vel, s, false); }
+  function pluck(m, delay, vel, s) { later(function () { pluckAt(ctx.currentTime + (delay || 0), m, vel, s); }); }
+  function ringingAt(s, t) { var v = voices[s]; return !!v && v.cut === null && v.end > t + 0.05; }
+  function ringing(s, delay) { return !!ctx && ringingAt(s, ctx.currentTime + (delay || 0)); }
+  function slur(m, delay, s, kind, vel) {
+    later(function () {
+      var now = ctx.currentTime, t = now + (delay || 0), v = voices[s];
+      vel = vel == null ? 0.75 : vel;
+      if (!ringingAt(s, t)) { pluckAt(t, m, vel, s); return; }
+      if (kind === '/') {
+        /* 滑音：同一條弦一路滑上去（或下來），在目標音的時間剛好到。滑的時間最多 0.12 秒 */
+        var r = v.rate * hz(m) / hz(v.m), from = Math.max(now, t - Math.min(0.12, (t - v.at) * 0.6));
+        v.src.playbackRate.setValueAtTime(v.rate, from);
+        v.src.playbackRate.exponentialRampToValueAtTime(r, t);
+        v.end = t + (v.end - t) * v.rate / r; v.rate = r; v.m = m; v.at = t;
+        return;
+      }
+      /* 搥弦、勾弦：新的音起音軟、小聲一點，前一個音很快讓位 */
+      free(s, t, 0.008);
+      voice(m, t, vel * (kind === 'p' ? 0.7 : 0.62), s, true);
+    });
+  }
+  /* 撥一下就停的聲音（悶音、節拍器）也要記著，按停止時才停得掉 */
+  function blip(o, head, g, t, len) { head.connect(g); g.connect(master); o.start(t); o.stop(t + len); track(o, g, t + len, null); }
+  /* 悶音：很短、很悶的一下，順便止住那條弦 */
+  function thud(m, delay, s) {
+    later(function () {
+      var t = ctx.currentTime + (delay || 0), o = ctx.createOscillator(), lp = ctx.createBiquadFilter(), g = ctx.createGain();
+      free(s, t, 0.006);
+      o.type = 'triangle'; o.frequency.value = hz(m);
+      lp.type = 'lowpass'; lp.frequency.value = 500;
+      g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.3, t + 0.005); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
+      o.connect(lp); blip(o, lp, g, t, 0.1);
+    });
+  }
+  function tick(delay, accent) {
+    later(function () {
+      var t = ctx.currentTime + (delay || 0) + 0.005, o = ctx.createOscillator(), g = ctx.createGain();
+      o.frequency.value = accent ? 1320 : 880;
+      g.gain.setValueAtTime(accent ? 0.2 : 0.11, t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.05);
+      blip(o, o, g, t, 0.06);
+    });
+  }
+  function hush() {
+    if (!ctx) return;
+    var t = ctx.currentTime;
+    live.slice().forEach(function (v) { damp(v, t, 0.05); });
+    voices = [null, null, null, null, null, null];
+  }
+  function now() { return ctx ? ctx.currentTime : 0; }
+  function prepare(list) { if (ctx) list.forEach(function (m) { strand(m, false); }); }
+
+  window.Guitar = { midi: midi, sound: { pluck: pluck, slur: slur, ringing: ringing, thud: thud, tick: tick, hush: hush, now: now, prepare: prepare, ready: ready } };
 })();

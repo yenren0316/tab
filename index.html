@@ -809,12 +809,29 @@
     for (var s = 0; s < 6; s++) { var v = bar.c[c + ',' + s]; if (v) { var m = /^(\d+|x)([hp\/~]?)$/.exec(v); if (m) out.push({ s: s, mute: m[1] === 'x', f: m[1] === 'x' ? 0 : Number(m[1]), tie: m[2] === '~' }); } }
     return out;
   }
-  function sound(b, c) {
-    var mem = rollOf(song.bars[b], c), k = 0;
-    notesAt(b, c).reverse().forEach(function (n) {   /* 由低音弦往高音弦 */
-      if (n.tie) return;
-      var d = mem.indexOf(n.s) >= 0 ? (k++) * 0.045 : 0;
-      if (n.mute) Guitar.sound.thud(Guitar.midi(n.s, 0), d); else Guitar.sound.pluck(Guitar.midi(n.s, n.f), d, 0.8);
+  /* 這個音是不是搥弦、勾弦、滑音的目標：同一條弦的前一個音（這小節裡往前找，找不到就是上一小節最後一個）帶著 h、p、/。
+     跟畫弧線的規則一樣（drawBar）。回傳那個記號，不是就回傳 '' */
+  function slurInto(b, c, s) {
+    var bar = song.bars[b], q = null, c2;
+    for (c2 = c - 1; c2 >= 0 && !(q = cellOf(bar, c2, s)); c2--) {}
+    if (!q && b > 0) { var pv = song.bars[b - 1]; for (c2 = pv.n - 1; c2 >= 0 && !(q = cellOf(pv, c2, s)); c2--) {} }
+    return q && q.m && q.m !== '~' ? q.m : '';
+  }
+  /* 發出一格裡的音。at 是要發聲的時間（聲音的時鐘，播放時會提前排好），沒給就是現在。
+     音會一直響到同一條弦彈下一個音或打悶音為止；搥、勾、滑的目標音不重撥；連音那條弦還在響就不重撥。
+     力度：拍子開頭重一點，好幾個音一起彈時最高的那個（通常是旋律）重一點 */
+  function sound(b, c, at) {
+    var bar = song.bars[b], mem = rollOf(bar, c), k = 0, notes = notesAt(b, c);
+    var onBeat = c % (bar.n / meterOf(song).beats) === 0, top = -1, topM = -1;
+    if (notes.length > 1) notes.forEach(function (n) { var m = Guitar.midi(n.s, n.f); if (!n.mute && m > topM) { topM = m; top = n.s; } });
+    notes.reverse().forEach(function (n) {   /* 由低音弦往高音弦 */
+      /* 延遲每個音當下才算，不要先算好一個共用：排好幾個音的期間聲音的時鐘可能已經往前走了一點 */
+      var d = (at == null ? 0 : Math.max(0, at - Guitar.sound.now())) + (mem.indexOf(n.s) >= 0 ? (k++) * 0.045 : 0), m = Guitar.midi(n.s, n.f);
+      var vel = 0.72 + (onBeat ? 0.06 : 0) + (n.s === top ? 0.07 : 0), into;
+      if (n.mute) Guitar.sound.thud(Guitar.midi(n.s, 0), d, n.s);
+      else if (n.tie) { if (!Guitar.sound.ringing(n.s, d)) Guitar.sound.pluck(m, d, vel, n.s); }
+      else if ((into = slurInto(b, c, n.s))) Guitar.sound.slur(m, d, n.s, into, vel);
+      else Guitar.sound.pluck(m, d, vel, n.s);
     });
   }
   $('bars').addEventListener('click', function (e) {
@@ -859,7 +876,7 @@
     if (/^\d$/.test(k)) {
       /* 剛打過一位數再打一位，就是兩位數的格數（最高 24 格） */
       var two = m && /^\d$/.test(m[1]) && !m[2] && Number(m[1] + k) <= 24 && m[1] !== '0' ? m[1] + k : k;
-      setCell(two); if (two.length === 1) Guitar.sound.pluck(Guitar.midi(sel.s, Number(two)), 0, 0.7);
+      setCell(two); if (two.length === 1) Guitar.sound.pluck(Guitar.midi(sel.s, Number(two)), 0, 0.7, sel.s);
     }
     else if (k === 'x') setCell('x');
     else if (k === 'bk') setCell('');
@@ -1008,13 +1025,16 @@
   $('paste-x').addEventListener('click', function () { $('paste-box').hidden = true; });
 
   /* ---------- 播放 ---------- */
-  var pl = { on: false, id: 0, b: 0, c: 0, at: 0, tick: true, loop: false, done: {}, second: false };
+  /* t 是下一格要發聲的時間（聲音的時鐘，秒）。gen 每次開始播就加一，舊的計時器看到不一樣就不做事 */
+  var pl = { on: false, id: 0, b: 0, c: 0, t: 0, gen: 0, tick: true, loop: false, done: {}, second: false };
   function setBpm(v) { v = Math.max(30, Math.min(200, v)); $('bpm').textContent = v; if (song && song.bpm !== v) { song.bpm = v; save(); } }
-  function stop() {
+  /* natural：播到最後自己停的，讓最後的音響完；其他（按停止、離開、復原）還在響的音很快淡掉 */
+  function stop(natural) {
     if (!pl.on) return;
     var t1 = $('tools').querySelector('[data-t="play1"]'), t2 = $('tools').querySelector('[data-t="playon"]');
     t1.classList.remove('on'); t1.textContent = '▶ 這小節'; t2.classList.remove('on'); t2.textContent = '▶ 從這裡';
-    pl.on = false; clearTimeout(pl.id);
+    pl.on = false; pl.gen++; clearTimeout(pl.id);
+    if (natural !== true) Guitar.sound.hush();
     Array.prototype.forEach.call($('bars').querySelectorAll('.now'), function (e) { e.classList.remove('now'); });
     $('play').setAttribute('aria-pressed', 'false'); $('play').querySelector('path').setAttribute('d', 'M7 4.5v15l13-7.5z');
     if (lock) { lock.release(); lock = null; }
@@ -1033,24 +1053,40 @@
       pl.b = i + 1; pl.second = false;
     }
   }
-  function step() {
+  /* 播放到的那一格亮起來 */
+  function lightUp(b, c) {
+    var col = colEl(b, c); if (!col) return;
+    Array.prototype.forEach.call($('bars').querySelectorAll('.now'), function (e) { e.classList.remove('now'); });
+    col.classList.add('now'); if (c === 0) col.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }
+  /* 排程：音照聲音自己的時鐘提前排好（最多排到 AHEAD 秒以後），亮格再用計時器跟上。
+     不要改回「計時器到了才發聲」：手機上計時器會晚幾毫秒到幾十毫秒，畫面捲動時更多，節奏會忽快忽慢 */
+  var AHEAD = 0.25;
+  function pump() {
     if (!pl.on) return;
-    var bar = song.bars[pl.b];
-    var col = colEl(pl.b, pl.c);
-    if (col) {
-      Array.prototype.forEach.call($('bars').querySelectorAll('.now'), function (e) { e.classList.remove('now'); });
-      col.classList.add('now'); if (pl.c === 0) col.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
-    var mt = meterOf(song);
-    if (pl.tick && pl.c % (bar.n / mt.beats) === 0) Guitar.sound.tick(0, pl.c === 0);
-    sound(pl.b, pl.c);
-    pl.at += mt.beats * 60000 / song.bpm / bar.n + ((bar.h || {})[pl.c] || 0) * 60000 / song.bpm;   /* 延長記號：多停幾拍 */
+    var now = Guitar.sound.now();
+    while (pl.t < now + AHEAD) if (!step(now)) return;
+    pl.id = setTimeout(pump, 50);
+  }
+  /* 排一格。回傳 false 表示播完了 */
+  function step(now) {
+    var b = pl.b, c = pl.c, bar = song.bars[b], mt = meterOf(song), d = Math.max(0, pl.t - now), gen = pl.gen;
+    if (pl.tick && c % (bar.n / mt.beats) === 0) Guitar.sound.tick(Math.max(0, pl.t - Guitar.sound.now()), c === 0);
+    sound(b, c, pl.t);
+    setTimeout(function () { if (pl.gen === gen) lightUp(b, c); }, d * 1000);
+    pl.t += mt.beats * 60 / song.bpm / bar.n + ((bar.h || {})[c] || 0) * 60 / song.bpm;   /* 延長記號：多停幾拍 */
     if (++pl.c >= bar.n) {
       pl.c = 0;
-      if (pl.once) { pl.id = setTimeout(stop, Math.max(0, pl.at - performance.now())); return; }
+      if (pl.once) return finish(now);
       if (!pl.loop) nextBar();
     }
-    if (pl.b >= song.bars.length) { pl.id = setTimeout(stop, Math.max(0, pl.at - performance.now())); return; }
-    pl.id = setTimeout(step, Math.max(0, pl.at - performance.now()));
+    if (pl.b >= song.bars.length) return finish(now);
+    return true;
+  }
+  function finish(now) {
+    var gen = pl.gen;
+    pl.id = setTimeout(function () { if (pl.gen === gen) stop(true); }, Math.max(0, pl.t - now) * 1000);
+    return false;
   }
   /* once：只播選到的那一小節一次（編輯時聽剛打的那一小節） */
   function startPlay(once) {
@@ -1059,7 +1095,16 @@
     Array.prototype.forEach.call($('tools').querySelectorAll('[data-t="play1"],[data-t="playon"]'), function (e) { e.classList.toggle('on', e.dataset.t === (once ? 'play1' : 'playon')); e.textContent = e.dataset.t === (once ? 'play1' : 'playon') ? '■ 停止' : e.textContent; });
     if ('wakeLock' in navigator) navigator.wakeLock.request('screen').then(function (l) { if (pl.on) lock = l; else l.release(); }, function () {});
     /* 等聲音真的開始跑再播第一格，不然手機上第一個音會被吃掉 */
-    Guitar.sound.ready().then(function () { if (!pl.on) return; pl.at = performance.now(); step(); });
+    var gen = ++pl.gen;
+    Guitar.sound.ready().then(function (ok) {
+      if (!pl.on || pl.gen !== gen) return;
+      if (!ok) { stop(); flashMsg('saved', '聲音剛才卡住了，已經重新接好，請再按一次播放'); return; }
+      /* 前兩小節用到的音先算好，第一個和弦才不會邊算邊排、晚一點才響 */
+      var ms = [];
+      [pl.b, pl.b + 1].forEach(function (b) { var bar = song.bars[b]; if (bar) Object.keys(bar.c).forEach(function (key) { var q = parse(bar.c[key]); if (q && q.v !== 'x') ms.push(Guitar.midi(Number(key.split(',')[1]), Number(q.v))); }); });
+      Guitar.sound.prepare(ms);
+      pl.t = Guitar.sound.now() + 0.06; pump();
+    });
   }
   $('play').addEventListener('click', function () { if (pl.on) stop(); else startPlay(false); });
   $('dn').addEventListener('click', function () { setBpm(song.bpm - 4); });
