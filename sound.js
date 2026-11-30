@@ -6,6 +6,9 @@
  *   Guitar.sound.slur(midi, 延遲, 弦, 'h'|'p'|'/', 力度) 搥弦、勾弦、滑音的目標音，不重撥：
  *                                                    搥勾是左手把弦敲響或勾響（起音軟、跟前一個音緊緊接著），
  *                                                    滑音是那條還在響的弦直接滑到新的音高。那條弦已經沒在響就當成一般撥弦
+ *   Guitar.sound.harm(midi, 延遲, 力度, 弦)            泛音：比較純、像鐘、響得比較久。midi 給泛音實際的音高（可以不是整數）
+ *   Guitar.sound.tap(midi, 延遲, 力度, 弦)             點弦：跟搥弦一樣起音軟，但那條弦前面沒有音也照樣響
+ *   Guitar.sound.slideOut(弦, 延遲, 往上嗎)            滑出：那條弦正在響的音往下（或往上）滑走，邊滑邊消失
  *   Guitar.sound.ringing(弦, 延遲)                    那條弦到時候還在響嗎（連音用：還在響就不重撥）
  *   Guitar.sound.thud(midi, 延遲, 弦)                 悶音。給了弦，也會止住那條弦
  *   Guitar.sound.knock(延遲)                          擊板：手敲在琴身上的一聲。不會止住弦，正在響的音照樣響
@@ -29,7 +32,7 @@
   var ctx = null, master = null, punch = null;       /* punch：不經過壓縮器、直接到最後一關的入口（擊板用） */
   var voices = [null, null, null, null, null, null];  /* 每條弦現在響著（或已經排好要響）的那個音 */
   var live = [];                                     /* 所有還沒結束的聲音，按停止時一起淡掉 */
-  var bufs = {};                                     /* 算好的弦聲。key 是音高，搥勾用的軟起音後面加 s */
+  var bufs = {};                                     /* 算好的弦聲。key 是音高，後面加音色：s 是搥勾點弦用的軟起音，h 是泛音 */
 
   function quiet(p) { if (p && p.catch) p.catch(function () {}); }
   function build() {
@@ -104,10 +107,11 @@
      迴路總長 = 延遲 N 個樣本 + 低通的 S 個樣本 + 全通濾波器的 d 個樣本，剛好等於一個週期，音才會準 */
   var SR = 32000;                                                   /* 吉他用不到更高的頻率，省記憶體 */
   function decay(m) { return 7 * Math.pow(2, -(m - 40) / 28); }     /* 降 60 dB 要幾秒：第 6 弦空弦 7 秒，越高越短 */
-  function strand(m, soft) {
-    var key = m + (soft ? 's' : '');
+  function strand(m, tone) {                          /* tone：''（撥弦）、's'（軟起音）、'h'（泛音） */
+    tone = tone === true ? 's' : tone || '';
+    var key = m + tone, soft = tone === 's';
     if (bufs[key]) return bufs[key];
-    var f = hz(m), t60 = decay(m), len = Math.floor(SR * (Math.min(4.5, t60 * 0.9) + 0.1));
+    var f = hz(m), t60 = decay(m) * (tone === 'h' ? 1.6 : 1), len = Math.floor(SR * (Math.min(4.5, t60 * 0.9) + 0.1));
     var b = ctx.createBuffer(1, len, SR), out = b.getChannelData(0), i;
     /* 每繞一圈基音要剩 g 倍，t60 秒後才會剛好降 60 dB。低通（S = 0.5 時是兩點平均）本身也會吃掉一點基音：
        吃得比 g 少就用 rho 補足；高音吃得太多就把 S 調小（高頻衰減慢一點），不然高音一下就沒了 */
@@ -116,9 +120,9 @@
     var H = Math.sqrt(1 - 2 * S * (1 - S) * (1 - Math.cos(w))), rho = Math.min(1, g / H);
     var p = SR / f, N = Math.floor(p - S - 0.1), d = p - S - N, C = (1 - d) / (1 + d);
     /* 激發：一個週期長的波形，放進迴路當作弦剛被撥開的樣子。第 k 個泛音的大小照「在離琴橋 1/7 的地方撥」算：
-       sin(kπ/7) / k^1.5（軟起音用 k^2.2，比較悶），相位隨機。不用純雜訊，因為雜訊的基音大小每個音高都不一樣，旋律會忽大忽小；
+       sin(kπ/7) / k^1.5（軟起音用 k^2.2，比較悶；泛音用 k^3，幾乎只剩基音，所以聽起來純），相位隨機。不用純雜訊，因為雜訊的基音大小每個音高都不一樣，旋律會忽大忽小；
        這樣算每個音高的基音都一樣大 */
-    var dl = new Float32Array(N), K = Math.floor(N / 2), pw = soft ? 2.2 : 1.5, amp = [], ph = [], seed = m * 977 + (soft ? 31 : 1), j;
+    var dl = new Float32Array(N), K = Math.floor(N / 2), pw = tone === 'h' ? 3 : soft ? 2.2 : 1.5, amp = [], ph = [], seed = Math.floor(m * 977) + (tone === 'h' ? 61 : soft ? 31 : 1), j;
     for (j = 1; j <= K; j++) { seed = (seed * 16807) % 2147483647; amp[j] = Math.sin(j * Math.PI / 7) / Math.pow(j, pw) / Math.sin(Math.PI / 7); ph[j] = seed / 2147483647 * 2 * Math.PI; }
     for (i = 0; i < N; i++) { var e = 0; for (j = 1; j <= K; j++) e += amp[j] * Math.sin(2 * Math.PI * j * i / N + ph[j]); dl[i] = e; }
     /* 繞迴路。最後 0.25 秒淡出，避免聲音檔結束的地方喀一聲 */
@@ -147,10 +151,11 @@
     try { v.src.stop(t + tc * 8); } catch (e) {}
   }
   function free(s, t, tc) { if (s == null) return; var v = voices[s]; voices[s] = null; if (v) damp(v, t, tc); }
-  function voice(m, t, vel, s, soft) {
-    var b = strand(m, soft), src = ctx.createBufferSource(), g = ctx.createGain(), peak = 0.08 * (vel == null ? 0.75 : vel);
+  function voice(m, t, vel, s, tone) {
+    tone = tone === true ? 's' : tone || '';
+    var b = strand(m, tone), src = ctx.createBufferSource(), g = ctx.createGain(), peak = 0.08 * (vel == null ? 0.75 : vel);
     src.buffer = b;
-    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(peak, t + (soft ? 0.012 : 0.002));
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(peak, t + (tone === 's' ? 0.012 : tone === 'h' ? 0.004 : 0.002));
     src.connect(g); g.connect(master); src.start(t);
     var v = track(src, g, t + b.duration, s);
     v.m = m; v.rate = 1; v.at = t;
@@ -159,6 +164,17 @@
   }
   function pluckAt(t, m, vel, s) { free(s, t, 0.012); voice(m, t, vel, s, false); }
   function pluck(m, delay, vel, s) { later(function () { pluckAt(ctx.currentTime + (delay || 0), m, vel, s); }); }
+  function harm(m, delay, vel, s) { later(function () { var t = ctx.currentTime + (delay || 0); free(s, t, 0.012); voice(m, t, vel, s, 'h'); }); }
+  function tap(m, delay, vel, s) { later(function () { var t = ctx.currentTime + (delay || 0); free(s, t, 0.008); voice(m, t, (vel == null ? 0.75 : vel) * 0.75, s, 's'); }); }
+  function slideOut(s, delay, up) {
+    later(function () {
+      var t = ctx.currentTime + (delay || 0), v = voices[s];
+      if (!ringingAt(s, t)) return;
+      var r = v.rate * Math.pow(2, (up ? 4 : -5) / 12);          /* 往上滑四個半音、往下滑五個，0.24 秒滑完，同時很快變小聲 */
+      v.src.playbackRate.setValueAtTime(v.rate, t); v.src.playbackRate.exponentialRampToValueAtTime(r, t + 0.24);
+      v.rate = r; voices[s] = null; damp(v, t + 0.05, 0.06);
+    });
+  }
   function ringingAt(s, t) { var v = voices[s]; return !!v && v.cut === null && v.end > t + 0.05; }
   function ringing(s, delay) { return !!ctx && ringingAt(s, ctx.currentTime + (delay || 0)); }
   function slur(m, delay, s, kind, vel) {
@@ -237,5 +253,5 @@
   function now() { return ctx ? ctx.currentTime : 0; }
   function prepare(list) { if (ctx) list.forEach(function (m) { strand(m, false); }); }
 
-  window.Guitar = { midi: midi, sound: { pluck: pluck, slur: slur, ringing: ringing, thud: thud, knock: knock, tick: tick, hush: hush, now: now, prepare: prepare, ready: ready } };
+  window.Guitar = { midi: midi, sound: { pluck: pluck, slur: slur, harm: harm, tap: tap, slideOut: slideOut, ringing: ringing, thud: thud, knock: knock, tick: tick, hush: hush, now: now, prepare: prepare, ready: ready } };
 })();
