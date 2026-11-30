@@ -316,9 +316,11 @@
     for (i = 0; i < m.base; i++) { out.push(m.sub === 3 ? String(i + 1) : i % 2 ? '&' : String(i / 2 + 1)); if (fine) out.push(''); }
     return out;
   }
-  /* 每一拍可以選的等分數。一般的拍（四分音符）：2 八分、4 十六分、3 三連音、6 六連音；
-     6/8 這類（附點四分音符）：3 八分、6 十六分、2 二連音、4 四連音、9 十六分三連音 */
-  function divChoices(sg) { return meterOf(sg).sub === 3 ? [3, 6, 2, 4, 9] : [2, 4, 3, 6]; }
+  /* 每一拍可以選的等分數。一般的拍（四分音符）：2 八分、4 十六分、8 三十二分、3 三連音、6 六連音；
+     6/8 這類（附點四分音符）：3 八分、6 十六分、12 三十二分、2 二連音、4 四連音、9 十六分三連音 */
+  function divChoices(sg) { return meterOf(sg).sub === 3 ? [3, 6, 12, 2, 4, 9] : [2, 4, 8, 3, 6]; }
+  /* 是不是要標數字的連音（三連音這類）。八分、十六分、三十二分不用標 */
+  function isTuplet(sg, k) { var sub = meterOf(sg).sub; return !(k === sub || k === sub * 2 || k === sub * 4); }
   function gcd(a, b) { return b ? gcd(b, a % b) : a; }
   function divs(sg, bar) { var m = meterOf(sg), per = bar.n / m.beats, out = []; for (var i = 0; i < m.beats; i++) out.push(bar.d && bar.d[i] ? bar.d[i] : per); return out; }
   /* 這小節實際顯示的格子：[{ c: 第幾格, beat, j: 這一拍的第幾個, k: 這一拍幾等分 }] */
@@ -627,18 +629,24 @@
 
     /* 符桿和連桿：同一拍裡的音連在一起，十六分音符多一條 */
     var beats = meterOf(song).beats, per = n / beats, fine = isFine(song, bar), tupOff = 0;
-    /* 有各拍不同等分的小節：一拍一拍畫。等分數是八分的兩倍以上就兩條連桿；三連音這類在連桿下面標數字 */
+    /* 有各拍不同等分的小節：一拍一拍畫。相鄰兩個音的距離在十六分音符以內多一條連桿，三十二分音符以內再多一條；三連音這類在連桿下面標數字 */
     if (bar.d) bar.d.forEach(function (kd, bi) {
       var slots = cols.filter(function (x) { return x.beat === bi; }), L = slots.filter(function (x) { return on[x.c]; });
-      var two = kd >= meterOf(song).sub * 2, y1 = bot + 19, y2 = bot + 13.5;
+      var subN = meterOf(song).sub, y1 = bot + 19;
+      function gap(a, b2) { return (b2.j - a.j) / kd; }                       /* 兩個音隔了幾分之幾拍 */
+      function extra(limit, y) {
+        L.forEach(function (x, i) {
+          var nextNear = i + 1 < L.length && gap(x, L[i + 1]) <= limit + 1e-6, prevNear = i > 0 && gap(L[i - 1], x) <= limit + 1e-6;
+          if (nextNear) h += '<line class="bm" x1="' + (X(x.c) - 0.7) + '" y1="' + y + '" x2="' + (X(L[i + 1].c) + 0.7) + '" y2="' + y + '"/>';
+          else if (!prevNear && L.length > 1 && 1 / kd <= limit + 1e-6 && x.j % 2) h += '<line class="bm" x1="' + (X(x.c) - 5) + '" y1="' + y + '" x2="' + (X(x.c) + 0.7) + '" y2="' + y + '"/>';
+        });
+      }
       L.forEach(function (x) { h += '<line class="st" x1="' + X(x.c) + '" y1="' + (bot + 4) + '" x2="' + X(x.c) + '" y2="' + (bot + 20) + '"/>'; });
       if (L.length > 1) h += '<line class="bm" x1="' + (X(L[0].c) - 0.7) + '" y1="' + y1 + '" x2="' + (X(L[L.length - 1].c) + 0.7) + '" y2="' + y1 + '"/>';
       else if (L.length === 1 && L[0].j) h += '<path class="st" d="M' + X(L[0].c) + ' ' + (bot + 20) + 'q7 -3 5 -10"/>';
-      if (two) L.forEach(function (x, i) {
-        if (i + 1 < L.length && L[i + 1].j - x.j === 1) h += '<line class="bm" x1="' + (X(x.c) - 0.7) + '" y1="' + y2 + '" x2="' + (X(L[i + 1].c) + 0.7) + '" y2="' + y2 + '"/>';
-        else if (L.length > 1 && !(i > 0 && x.j - L[i - 1].j === 1)) h += '<line class="bm" x1="' + (X(x.c) - 5) + '" y1="' + y2 + '" x2="' + (X(x.c) + 0.7) + '" y2="' + y2 + '"/>';
-      });
-      if (!plainDiv(song, kd) && L.length) { tupOff = 12; h += '<text class="tp" x="' + ((X(slots[0].c) + X(slots[slots.length - 1].c)) / 2) + '" y="' + (bot + 31) + '">' + (kd === 9 ? '3·3·3' : kd) + '</text>'; }
+      extra(1 / (subN * 2), bot + 13.5);
+      extra(1 / (subN * 4), bot + 8);
+      if (isTuplet(song, kd) && L.length) { tupOff = 12; h += '<text class="tp" x="' + ((X(slots[0].c) + X(slots[slots.length - 1].c)) / 2) + '" y="' + (bot + 31) + '">' + (kd === 9 ? '3·3·3' : kd) + '</text>'; }
     });
     for (var k = 0; k < beats && !bar.d; k++) {
       var L = []; for (c = k * per; c < (k + 1) * per; c++) if (on[c]) L.push(c);
@@ -846,7 +854,7 @@
     }
     if (k === 'rs' || k === 're') { bar[k] = !bar[k]; song.at = Date.now(); save(); drawBar(b); return; }
     if (k === 'volta') { bar.v = !bar.v ? '1.' : bar.v === '1.' ? '2.' : ''; song.at = Date.now(); save(); drawBar(b); return; }
-    if (k === 'div') {   /* 輪流換這一拍的等分數：八分 → 十六分 → 三連音 → 六連音（6/8：八分 → 十六分 → 二連音 → 四連音 → 十六分三連音） */
+    if (k === 'div') {   /* 輪流換這一拍的等分數，順序見 divChoices */
       var opts = divChoices(song), bt = beatOf(bar, sel.col), curK = divs(song, bar)[bt], nextK = opts[(opts.indexOf(curK) + 1) % opts.length];
       if (!setBeatDiv(bar, bt, nextK)) return;
       sel.col = bt * (bar.n / meterOf(song).beats);
