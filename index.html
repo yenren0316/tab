@@ -990,7 +990,7 @@
         var pv = into === '/' ? prevOn(b, c, n.s) : null;
         if (!(pv && scoopTo(pv.b, pv.c, n.s) && Guitar.sound.ringing(n.s, d))) Guitar.sound.slur(m, d, n.s, into, vel);
       }
-      else if ((sc = scoopTo(b, c, n.s))) Guitar.sound.slideIn(m, sc.m, d, sc.secs, vel * 0.9, n.s);   /* 「滑進去」：只撥這一次 */
+      else if ((sc = scoopTo(b, c, n.s))) Guitar.sound.slideIn(m, sc.m, d, sc.secs, vel, n.s);   /* 「滑進去」：只撥這一次 */
       else {
         /* 「一個接一個」的滑音的起點：很快就滑走的（四分之一秒以內）彈輕一點、起音軟一點，主角是滑過去的那個音。
            按得越久越接近一般的力道，0.6 秒以上就照常 */

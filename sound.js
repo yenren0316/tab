@@ -205,14 +205,22 @@
     });
   }
   /* 滑進去：只撥一次，音高從 m0 幾乎馬上開始滑，secs 秒後到 m1，然後停在 m1。聽起來是一個音，不是兩個。
-     用的是 m1 的弦聲，開頭放慢（往下滑就是放快）到 m0 的音高，再平順地回到正常的速度 */
+     用的是 m1 的弦聲，開頭放慢（往下滑就是放快）到 m0 的音高，再平順地回到正常的速度。
+     音量：滑的時候小聲（IN_LOW 成），後半段升上來，到目的地剛好是全部（一般力道的 IN_GAIN 倍）——主角是目的地，滑只是帶過。
+     想讓滑的聲音更小就調小 IN_LOW，想讓目的地更大聲就調大 IN_GAIN */
+  var IN_LOW = 0.4, IN_GAIN = 1.1;
   function slideIn(m0, m1, delay, secs, vel, s) {
     later(function () {
       var t = when(delay); free(s, t, 0.012);
-      var v = voice(m1, t, vel, s, false), r0 = hz(m0) / hz(m1), hold = Math.min(0.03, secs * 0.2);
+      var v = voice(m1, t, (vel == null ? 0.75 : vel) * IN_GAIN, s, false), r0 = hz(m0) / hz(m1), hold = Math.min(0.03, secs * 0.2), full = v.g.gain.value;
       v.src.playbackRate.setValueAtTime(r0, t);
       v.src.playbackRate.setValueAtTime(r0, t + hold);
       v.src.playbackRate.exponentialRampToValueAtTime(1, t + secs);
+      /* 這裡的音量變化是在聲音開始之前就排好的，而且 gain.value 留在「到了之後」的大小，
+         所以之後這個音被接掉時就算漏出 gain.value 也是對的值（原因見 voice()） */
+      v.g.gain.setValueAtTime(full * IN_LOW, t);
+      v.g.gain.setValueAtTime(full * IN_LOW, t + secs * 0.55);
+      v.g.gain.linearRampToValueAtTime(full, t + secs);
     });
   }
   function ringingAt(s, t) { var v = voices[s]; return !!v && v.cut === null && v.end > t + 0.05; }
