@@ -30,7 +30,7 @@
   function hz(m) { return 440 * Math.pow(2, (m - 69) / 12); }
 
   /* ---------- 聲音 ---------- */
-  var ctx = null, master = null, punch = null;       /* punch：不經過壓縮器、直接到最後一關的入口（擊板用） */
+  var ctx = null, master = null;
   var voices = [null, null, null, null, null, null];  /* 每條弦現在響著（或已經排好要響）的那個音 */
   var live = [];                                     /* 所有還沒結束的聲音，按停止時一起淡掉 */
   var bufs = {};                                     /* 算好的弦聲。key 是音高，後面加音色：s 是搥勾點弦用的軟起音，h 是泛音 */
@@ -40,21 +40,28 @@
     var AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return false;
     ctx = new AC(); bufs = {}; hiss = null; voices = [null, null, null, null, null, null]; live = [];
-    master = ctx.createGain(); master.gain.value = 0.8;
+    master = ctx.createGain(); master.gain.value = LOUD;
     /* 琴身：低頻共鳴多一點、太亮的高頻收一點 */
     var body = ctx.createBiquadFilter(); body.type = 'peaking'; body.frequency.value = 110; body.Q.value = 1.1; body.gain.value = 3;
     var air = ctx.createBiquadFilter(); air.type = 'highshelf'; air.frequency.value = 5000; air.gain.value = -4;
-    /* 很多弦一起響的時候不要破音：先輕輕壓一下，最後再擋住尖峰 */
-    var comp = ctx.createDynamicsCompressor(), limit = ctx.createDynamicsCompressor();
-    comp.threshold.value = -20; comp.knee.value = 8; comp.ratio.value = 4; comp.attack.value = 0.003; comp.release.value = 0.2;
-    limit.threshold.value = -4; limit.knee.value = 0; limit.ratio.value = 20; limit.attack.value = 0.001; limit.release.value = 0.1;
-    master.connect(body); body.connect(air); air.connect(comp); comp.connect(limit); limit.connect(ctx.destination);
-    punch = limit;
+    /* 很多弦一起響的時候不要破音：最後一關把超過的尖峰圓滑地壓平（軟削波），小於 CLIP 的聲音完全不動。
+       不要換成壓縮器（DynamicsCompressor）：壓縮器是聽到大聲就把「整體」音量拉低、過一下再放開，
+       悶音、擊板、刷弦這種又短又大聲的音一來，還在響的弦就跟著凹一下，聽起來像背景裡有東西跟著節奏在敲 */
+    var mix = ctx.createGain(), pre = ctx.createGain(), clip = ctx.createWaveShaper(), n = 4097, curve = new Float32Array(n), top = 0.92, R = 2;
+    for (var i = 0; i < n; i++) {             /* 曲線橫軸是輸入 −R 到 R；CLIP 以下是直線，以上用 tanh 慢慢貼近 top */
+      var x = (i / (n - 1) * 2 - 1) * R, a = Math.abs(x);
+      curve[i] = (a <= CLIP ? a : CLIP + (top - CLIP) * Math.tanh((a - CLIP) / (top - CLIP))) * (x < 0 ? -1 : 1);
+    }
+    pre.gain.value = 1 / R; clip.curve = curve; clip.oversample = '2x';
+    master.connect(body); body.connect(air); air.connect(mix); mix.connect(pre); pre.connect(clip); clip.connect(ctx.destination);
     /* 一點點房間的殘響，音和音之間不會乾乾地斷開 */
     var rev = ctx.createConvolver(), wet = ctx.createGain(); rev.buffer = room(); wet.gain.value = 0.16;
-    air.connect(rev); rev.connect(wet); wet.connect(comp);
+    air.connect(rev); rev.connect(wet); wet.connect(mix);
     return true;
   }
+  /* 整體音量，和開始壓平尖峰的高度（1 是滿）。各種聲音的大小是配好的：一個撥弦的尖峰大約 0.1（乘 LOUD 之前），
+     一個悶音跟它差不多，擊板大約一倍半。要調大小聲改 LOUD，不要個別去放大某一種聲音 */
+  var LOUD = 2.2, CLIP = 0.6;
   /* 殘響：兩聲道、1.4 秒、越後面越悶的雜訊 */
   function room() {
     var sr = ctx.sampleRate, len = Math.floor(sr * 1.4), b = ctx.createBuffer(2, len, sr);
@@ -133,6 +140,9 @@
       prev = v; ax = l; ay = y; dl[k] = y * rho; if (++k === N) k = 0;
       out[i] = i > len - fade ? v * (len - i) / fade : v;
     }
+    /* 起音：開頭一小段從 0 升上來（撥弦 2 毫秒，泛音 4 毫秒，軟起音 12 毫秒）。做在聲音檔裡，不要用音量的排程做，原因見 voice() */
+    var rise = Math.floor(SR * (soft ? 0.012 : tone === 'h' ? 0.004 : 0.002));
+    for (i = 0; i < rise; i++) out[i] *= i / rise;
     bufs[key] = b;
     return b;
   }
@@ -144,32 +154,43 @@
     src.onended = function () { var i = live.indexOf(v); if (i >= 0) live.splice(i, 1); if (s != null && voices[s] === v) voices[s] = null; };
     return v;
   }
-  /* 讓一個聲音從 t 開始淡掉（tc 越小停得越快）。還沒開始響的，會直接不響 */
+  /* 讓一個聲音從 t 開始淡掉（tc 越小停得越快）。還沒開始響的，直接不讓它響 */
   function damp(v, t, tc) {
     if (v.cut !== null && v.cut <= t) return;
     v.cut = t; v.end = Math.min(v.end, t + tc * 4);
+    if (v.at >= t) {
+      try { v.g.gain.cancelScheduledValues(0); v.g.gain.value = 0; } catch (e) {}
+      try { v.src.stop(t); } catch (e2) {}
+      return;
+    }
     v.g.gain.cancelScheduledValues(t); v.g.gain.setTargetAtTime(0, t, tc);
-    try { v.src.stop(t + tc * 8); } catch (e) {}
+    try { v.src.stop(t + tc * 8); } catch (e3) {}
   }
   function free(s, t, tc) { if (s == null) return; var v = voices[s]; voices[s] = null; if (v) damp(v, t, tc); }
   function voice(m, t, vel, s, tone) {
     tone = tone === true ? 's' : tone || '';
-    var b = strand(m, tone), src = ctx.createBufferSource(), g = ctx.createGain(), peak = 0.08 * (vel == null ? 0.75 : vel);
+    var b = strand(m, tone), src = ctx.createBufferSource(), g = ctx.createGain();
+    /* 音量「直接設成」這個音的大小（gain.value），不要排 setValueAtTime／ramp 讓它從 0 升上來，起音做在聲音檔裡。
+       原因：聲音還在播的時候去幫音量排新的變化（同一條弦被接掉時的淡出），瀏覽器偶爾會有一個取樣點（有的瀏覽器是一小段）
+       不照排程、改用 gain.value 播出來。gain.value 沒設過就是 1，比正常的音量大十幾倍，聽起來就是跟著旋律出現的「叩」一聲。
+       設成正常的音量之後，就算漏出來也是對的值 */
+    g.gain.value = 0.08 * (vel == null ? 0.75 : vel);
     src.buffer = b;
-    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(peak, t + (tone === 's' ? 0.012 : tone === 'h' ? 0.004 : 0.002));
     src.connect(g); g.connect(master); src.start(t);
     var v = track(src, g, t + b.duration, s);
     v.m = m; v.rate = 1; v.at = t;
     if (s != null) voices[s] = v;
     return v;
   }
+  /* 幾秒後的時間，至少留 10 毫秒：排在「現在」的話，等聲音那邊真的處理到，時間已經過了 */
+  function when(delay) { return ctx.currentTime + Math.max(0.01, delay || 0); }
   function pluckAt(t, m, vel, s) { free(s, t, 0.012); voice(m, t, vel, s, false); }
-  function pluck(m, delay, vel, s) { later(function () { pluckAt(ctx.currentTime + (delay || 0), m, vel, s); }); }
-  function harm(m, delay, vel, s) { later(function () { var t = ctx.currentTime + (delay || 0); free(s, t, 0.012); voice(m, t, vel, s, 'h'); }); }
-  function tap(m, delay, vel, s) { later(function () { var t = ctx.currentTime + (delay || 0); free(s, t, 0.008); voice(m, t, (vel == null ? 0.75 : vel) * 0.75, s, 's'); }); }
+  function pluck(m, delay, vel, s) { later(function () { pluckAt(when(delay), m, vel, s); }); }
+  function harm(m, delay, vel, s) { later(function () { var t = when(delay); free(s, t, 0.012); voice(m, t, vel, s, 'h'); }); }
+  function tap(m, delay, vel, s) { later(function () { var t = when(delay); free(s, t, 0.008); voice(m, t, (vel == null ? 0.75 : vel) * 0.75, s, 's'); }); }
   function slideOut(s, delay, up) {
     later(function () {
-      var t = ctx.currentTime + (delay || 0), v = voices[s];
+      var t = when(delay), v = voices[s];
       if (!ringingAt(s, t)) return;
       var r = v.rate * Math.pow(2, (up ? 4 : -5) / 12);          /* 往上滑四個半音、往下滑五個，0.24 秒滑完，同時很快變小聲 */
       v.src.playbackRate.setValueAtTime(v.rate, t); v.src.playbackRate.exponentialRampToValueAtTime(r, t + 0.24);
@@ -180,7 +201,7 @@
   function ringing(s, delay) { return !!ctx && ringingAt(s, ctx.currentTime + (delay || 0)); }
   function slur(m, delay, s, kind, vel) {
     later(function () {
-      var now = ctx.currentTime, t = now + (delay || 0), v = voices[s];
+      var now = ctx.currentTime, t = when(delay), v = voices[s];
       vel = vel == null ? 0.75 : vel;
       if (!ringingAt(s, t)) { pluckAt(t, m, vel, s); return; }
       if (kind === '/') {
@@ -197,20 +218,22 @@
     });
   }
   /* 撥一下就停的聲音（悶音、節拍器）也要記著，按停止時才停得掉 */
-  function blip(o, head, g, t, len, dest) { head.connect(g); g.connect(dest || master); o.start(t); o.stop(t + len); track(o, g, t + len, null); }
+  function blip(o, head, g, t, len) { head.connect(g); g.connect(master); o.start(t); o.stop(t + len); track(o, g, t + len, null).at = t; }
+  /* 短聲音用的音量節點：gain.value 先設成 0 再排變化（原因同 voice()：漏出來的時候是 0，不是 1） */
+  function hushed() { var g = ctx.createGain(); g.gain.value = 0; return g; }
   /* 悶音：很短、很悶的一下，順便止住那條弦 */
   function thud(m, delay, s) {
     later(function () {
-      var t = ctx.currentTime + (delay || 0), o = ctx.createOscillator(), lp = ctx.createBiquadFilter(), g = ctx.createGain();
+      var t = when(delay), o = ctx.createOscillator(), lp = ctx.createBiquadFilter(), g = hushed();
       free(s, t, 0.006);
       o.type = 'triangle'; o.frequency.value = hz(m);
       lp.type = 'lowpass'; lp.frequency.value = 500;
-      g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.3, t + 0.005); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
+      /* 音量跟一個撥弦差不多。刷弦悶音是好幾條弦一起，太大聲的話會蓋過其他聲音 */
+      g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.11, t + 0.005); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
       o.connect(lp); blip(o, lp, g, t, 0.1);
     });
   }
-  /* 擊板：琴身的共鳴（一低一高兩個很快掉下去的音）加上手碰到面板那一下很短的雜訊。
-     不走壓縮器（接到 punch）：走的話這一下會把同時在響的弦壓小，聽起來反而像聲音凹下去，不像敲了一下 */
+  /* 擊板：琴身的共鳴（一低一高兩個很快掉下去的音）加上手碰到面板那一下很短的雜訊 */
   var hiss = null;
   function noise() {
     if (hiss) return hiss;
@@ -221,24 +244,24 @@
   }
   function knock(delay) {
     later(function () {
-      var t = ctx.currentTime + (delay || 0);
+      var t = when(delay);
       /* [開始的頻率, 結束的頻率, 音量, 消失的快慢（秒，越小越快）, 波形]：低的是琴身的「咚」，高的是面板的「叩」 */
-      [[105, 85, 0.3, 0.035, 'sine'], [270, 215, 0.4, 0.02, 'triangle']].forEach(function (b) {
-        var o = ctx.createOscillator(), g = ctx.createGain();
+      [[105, 85, 0.1, 0.035, 'sine'], [270, 215, 0.13, 0.02, 'triangle']].forEach(function (b) {
+        var o = ctx.createOscillator(), g = hushed();
         o.type = b[4]; o.frequency.setValueAtTime(b[0], t); o.frequency.exponentialRampToValueAtTime(b[1], t + b[3] * 3);
         g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(b[2], t + 0.002); g.gain.setTargetAtTime(0, t + 0.002, b[3]);
-        blip(o, o, g, t, b[3] * 8, punch);
+        blip(o, o, g, t, b[3] * 8);
       });
       /* 手碰到面板那一下：很短的雜訊 */
-      var n = ctx.createBufferSource(), bp = ctx.createBiquadFilter(), g2 = ctx.createGain();
+      var n = ctx.createBufferSource(), bp = ctx.createBiquadFilter(), g2 = hushed();
       n.buffer = noise(); bp.type = 'bandpass'; bp.frequency.value = 2500; bp.Q.value = 0.7;
-      g2.gain.setValueAtTime(0, t); g2.gain.linearRampToValueAtTime(1, t + 0.001); g2.gain.setTargetAtTime(0, t + 0.001, 0.01);
-      n.connect(bp); blip(n, bp, g2, t, 0.075, punch);
+      g2.gain.setValueAtTime(0, t); g2.gain.linearRampToValueAtTime(0.33, t + 0.001); g2.gain.setTargetAtTime(0, t + 0.001, 0.01);
+      n.connect(bp); blip(n, bp, g2, t, 0.075);
     });
   }
   function tick(delay, accent) {
     later(function () {
-      var t = ctx.currentTime + (delay || 0) + 0.005, o = ctx.createOscillator(), g = ctx.createGain();
+      var t = when(delay) + 0.005, o = ctx.createOscillator(), g = hushed();
       o.frequency.value = accent ? 1320 : 880;
       g.gain.setValueAtTime(accent ? 0.2 : 0.11, t);
       g.gain.exponentialRampToValueAtTime(0.0001, t + 0.05);
@@ -252,8 +275,8 @@
     voices = [null, null, null, null, null, null];
   }
   function now() { return ctx ? ctx.currentTime : 0; }
-  /* 聲音排在時鐘上的某個時間，真的從喇叭出來還要再晚一點：裝置的輸出延遲（手機喇叭幾十毫秒，藍牙耳機可以到 0.2 秒以上），
-     加上最後兩個壓縮器各 6 毫秒的預先延遲。瀏覽器有的直接給（outputLatency），有的要從 getOutputTimestamp 推：
+  /* 聲音排在時鐘上的某個時間，真的從喇叭出來還要再晚一點：裝置的輸出延遲（手機喇叭幾十毫秒，藍牙耳機可以到 0.2 秒以上）。
+     瀏覽器有的直接給（outputLatency），有的要從 getOutputTimestamp 推：
      它說「performanceTime 那一刻，喇叭正在放時鐘上 contextTime 的聲音」，跟現在的時鐘一比就知道晚多少 */
   function lag() {
     if (!ctx) return 0;
@@ -263,7 +286,7 @@
       try { var ts = ctx.getOutputTimestamp(); if (ts && ts.performanceTime > 0) l = ctx.currentTime - (ts.contextTime + (performance.now() - ts.performanceTime) / 1000); } catch (e) {}
     }
     if (!(l > 0)) l = ctx.baseLatency > 0 ? ctx.baseLatency : 0;
-    return Math.min(0.6, l + 0.012);
+    return Math.min(0.6, l);
   }
   function prepare(list) { if (ctx) list.forEach(function (m) { strand(m, false); }); }
 

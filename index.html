@@ -1156,7 +1156,7 @@
   /* ---------- 播放 ---------- */
   /* t 是下一格要發聲的時間（聲音的時鐘，秒）。gen 每次開始播就加一，舊的計時器看到不一樣就不做事。
      q 是已經排好聲音、還沒亮起來的格子 [{ t, b, c }]，lit 是現在亮著的那一格 */
-  var pl = { on: false, id: 0, b: 0, c: 0, t: 0, gen: 0, tick: true, loop: false, done: {}, second: false, q: [], lit: null };
+  var pl = { on: false, id: 0, b: 0, c: 0, t: 0, gen: 0, tick: true, loop: false, done: {}, second: false, q: [], lit: null, lag: 0, lagAt: 0 };
   function setBpm(v) { v = Math.max(30, Math.min(200, v)); $('bpm').textContent = v; if (song && song.bpm !== v) { song.bpm = v; save(); } }
   /* natural：播到最後自己停的，讓最後的音響完；其他（按停止、離開、復原）還在響的音很快淡掉 */
   function stop(natural) {
@@ -1196,7 +1196,9 @@
      快歌一格才 0.1 秒多，不扣掉的話亮格會比聽到的聲音早一兩格 */
   function follow() {
     if (!pl.on) return;
-    var heard = Guitar.sound.now() - Guitar.sound.lag();
+    var ms = performance.now();
+    if (!(ms - pl.lagAt < 500)) { pl.lag = Guitar.sound.lag(); pl.lagAt = ms; }   /* 輸出延遲半秒問一次就夠，不用每個畫格都問 */
+    var heard = Guitar.sound.now() - pl.lag;
     while (pl.q.length && pl.q[0].t <= heard) { var e = pl.q.shift(); lightUp(e.b, e.c); }
     requestAnimationFrame(follow);
   }
@@ -1244,7 +1246,7 @@
       var ms = [];
       [pl.b, pl.b + 1].forEach(function (b) { var bar = song.bars[b]; if (bar) Object.keys(bar.c).forEach(function (key) { var q = parse(bar.c[key]); if (q && q.v !== 'x' && !q.nat && !q.ah) ms.push(pitch(Number(key.split(',')[1]), Number(q.v))); }); });
       Guitar.sound.prepare(ms);
-      pl.t = Guitar.sound.now() + 0.06; pl.q = []; pump(); requestAnimationFrame(follow);
+      pl.t = Guitar.sound.now() + 0.06; pl.q = []; pl.lagAt = 0; pump(); requestAnimationFrame(follow);
     });
   }
   $('play').addEventListener('click', function () { if (pl.on) stop(); else startPlay(false); });
