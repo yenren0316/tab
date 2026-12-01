@@ -932,6 +932,14 @@
     if (!q && b > 0) { var pv = song.bars[b - 1]; for (c2 = pv.n - 1; c2 >= 0 && !(q = cellOf(pv, c2, s)); c2--) {} }
     return q && 'hp/'.indexOf(q.m || '-') >= 0 ? q.m : '';
   }
+  /* 滑音的起點離目標音幾秒。目標是同一條弦的下一個音（這小節後面，沒有就是下一小節的第一個），跟畫斜線的規則一樣。沒有目標就回傳 Infinity */
+  var LEAD = 0.5;                                       /* 很快就滑走的起點，力道是一般的幾成 */
+  function slideSecs(b, c, s) {
+    var bar = song.bars[b], per = barSecs(song, bar) / bar.n, nx = song.bars[b + 1], c2;
+    for (c2 = c + 1; c2 < bar.n; c2++) if (cellOf(bar, c2, s)) return (c2 - c) * per;
+    if (nx) for (c2 = 0; c2 < nx.n; c2++) if (cellOf(nx, c2, s)) return (bar.n - c) * per + c2 * barSecs(song, nx) / nx.n;
+    return Infinity;
+  }
   /* 實際發出的音高：這條弦的空弦音（照調弦）＋ 移調夾 ＋ 格數 */
   function pitch(s, f) { return tuningOf(song)[s] + f + ((song && song.capo) || 0); }
   /* 一個音（notesAt 給的）實際的音高。自然泛音：空弦加上泛音；人工泛音：按著的音再加上泛音（輕碰的格數不在按弦格後面就當成高八度） */
@@ -956,7 +964,13 @@
       else if (n.nat || n.ah) Guitar.sound.harm(m, d, vel, n.s);
       else if (n.tap) Guitar.sound.tap(m, d, vel, n.s);
       else if (!n.tie && (into = slurInto(b, c, n.s))) Guitar.sound.slur(m, d, n.s, into, vel);
-      else Guitar.sound.pluck(m, d, vel, n.s);
+      else {
+        /* 滑音的起點：很快就滑走的（四分之一秒以內）只是帶過，彈輕一點、起音軟一點，主角是滑過去的那個音。
+           按得越久越接近一般的力道，0.6 秒以上就照常 */
+        var lead = 1;
+        if (n.m === '/') { var len = slideSecs(b, c, n.s); lead = len <= 0.25 ? LEAD : len >= 0.6 ? 1 : LEAD + (1 - LEAD) * (len - 0.25) / 0.35; }
+        Guitar.sound.pluck(m, d, vel * lead, n.s, lead < 0.9);
+      }
       /* 滑出：音響了半格左右開始滑走 */
       if (n.m === '\\' || n.m === '^') Guitar.sound.slideOut(n.s, d + Math.max(0.06, Math.min(0.2, cellT * 0.5)), n.m === '^');
     });

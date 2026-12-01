@@ -2,10 +2,11 @@
  * 六線譜：發聲（撥弦、搥勾滑、悶音、拍點）
  *
  *   Guitar.midi(弦 0–5, 格)                         第 1 弦是 0
- *   Guitar.sound.pluck(midi, 延遲秒數, 力度, 弦)       撥弦。給了弦，那條弦上還在響的音會被這個音接掉（一條弦一次只響一個音）
+ *   Guitar.sound.pluck(midi, 延遲秒數, 力度, 弦, 軟)    撥弦。給了弦，那條弦上還在響的音會被這個音接掉（一條弦一次只響一個音）。
+ *                                                    「軟」是起音柔一點（滑音很短的起點用）
  *   Guitar.sound.slur(midi, 延遲, 弦, 'h'|'p'|'/', 力度) 搥弦、勾弦、滑音的目標音，不重撥：
  *                                                    搥勾是左手把弦敲響或勾響（起音軟、跟前一個音緊緊接著），
- *                                                    滑音的目標音開頭從旁邊一點點滑進準確的音高。那條弦已經沒在響就當成一般撥弦
+ *                                                    滑音是前一個音的後半段平順地滑到目標的音高，再接上起音軟的目標音。那條弦已經沒在響就當成一般撥弦
  *   Guitar.sound.harm(midi, 延遲, 力度, 弦)            泛音：比較純、像鐘、響得比較久。midi 給泛音實際的音高（可以不是整數）
  *   Guitar.sound.tap(midi, 延遲, 力度, 弦)             點弦：跟搥弦一樣起音軟，但那條弦前面沒有音也照樣響
  *   Guitar.sound.slideOut(弦, 延遲, 往上嗎)            滑出：那條弦正在響的音往下（或往上）滑走，邊滑邊消失
@@ -188,8 +189,8 @@
   var base = null;
   function clock(T) { base = T == null ? null : T; }
   function when(delay) { var soon = ctx.currentTime + 0.01; return Math.max(soon, (base === null ? ctx.currentTime : base) + (delay || 0)); }
-  function pluckAt(t, m, vel, s) { free(s, t, 0.012); voice(m, t, vel, s, false); }
-  function pluck(m, delay, vel, s) { later(function () { pluckAt(when(delay), m, vel, s); }); }
+  function pluckAt(t, m, vel, s, soft) { free(s, t, 0.012); voice(m, t, vel, s, !!soft); }
+  function pluck(m, delay, vel, s, soft) { later(function () { pluckAt(when(delay), m, vel, s, soft); }); }
   function harm(m, delay, vel, s) { later(function () { var t = when(delay); free(s, t, 0.012); voice(m, t, vel, s, 'h'); }); }
   function tap(m, delay, vel, s) { later(function () { var t = when(delay); free(s, t, 0.008); voice(m, t, (vel == null ? 0.75 : vel) * 0.75, s, 's'); }); }
   function slideOut(s, delay, up) {
@@ -204,25 +205,33 @@
   }
   function ringingAt(s, t) { var v = voices[s]; return !!v && v.cut === null && v.end > t + 0.05; }
   function ringing(s, delay) { return !!ctx && ringingAt(s, (base === null ? ctx.currentTime : base) + (delay || 0)); }
-  /* 滑音的目標音開頭偏多少個半音、多久滑進準確的音高。想要滑的感覺明顯一點就調大，想更淡就調小（0 就是完全不滑，跟搥弦一樣） */
-  var SCOOP = 0.7, SCOOP_T = 0.04;
+  /* 滑音：GLIDE 是滑過去那一段最長幾秒（實際是起點那個音長度的一半，不超過這個數字）。
+     起點太短、來不及滑的時候，改成目標音開頭偏 SCOOP 個半音、在 SCOOP_T 秒內滑進準確的音高 */
+  var GLIDE = 0.12, SCOOP = 0.7, SCOOP_T = 0.04;
   function slur(m, delay, s, kind, vel) {
     later(function () {
       var now = ctx.currentTime, t = when(delay), v = voices[s];
       vel = vel == null ? 0.75 : vel;
       if (!ringingAt(s, t)) { pluckAt(t, m, vel, s); return; }
       if (kind === '/') {
-        /* 滑音：只做「滑進目標音」那一點點。前一個音在目標音前一小段很快變小聲（不滑、音高不動），
-           目標音是起音軟的新音，開頭從旁邊（往上滑就從低一點、往下滑就從高一點）在 SCOOP_T 秒內滑進準確的音高。
-           試過兩種都不好，不要改回去：
-           一、把舊的音連續拉到新的音高、目標音不另外發聲 → 像合成器，而且目標音小到幾乎聽不見；
-           二、舊的音一格一格滑過整段距離 → 滑的那一段太明顯，聽起來「咕溜」一聲，很突兀 */
-        var up = hz(m) > hz(v.m), from = Math.max(now + 0.005, t - Math.min(0.04, (t - v.at) * 0.4));
-        if (from < t) v.g.gain.setTargetAtTime(v.g.gain.value * 0.4, from, (t - from) / 2);
-        free(s, t, 0.012);
-        var nv = voice(m, t, vel * 0.72, s, true);
-        nv.src.playbackRate.setValueAtTime(Math.pow(2, (up ? -SCOOP : SCOOP) / 12), t);
-        nv.src.playbackRate.linearRampToValueAtTime(1, t + SCOOP_T);
+        /* 滑音：前一個音（起點）在後半段「平順地」滑到目標的音高，剛好在目標音的時間到；到了就換成一個起音軟的新音，
+           兩個音高一樣，所以接得起來。起點要多輕是 index.html 的 sound() 決定的（很快就滑走的起點只是帶過，彈得輕）。
+           試過三種都不好，不要改回去：
+           一、只把舊的音拉到新的音高、目標音不另外發聲 → 目標音沒有自己的聲音，起點按久了再滑會小到幾乎聽不見；
+           二、舊的音一格一格跳過去 → 有階梯感，聽起來「咕溜」一聲，很突兀；
+           三、完全不滑、只讓目標音開頭偏一點 → 聽不出是滑音 */
+        var r = v.rate * hz(m) / hz(v.m), from = Math.max(now + 0.005, t - Math.min(GLIDE, (t - v.at) * 0.5));
+        if (from < t - 0.012) {
+          v.src.playbackRate.setValueAtTime(v.rate, from);
+          v.src.playbackRate.exponentialRampToValueAtTime(r, t);
+          free(s, t, 0.014);
+          voice(m, t, vel * 0.9, s, true);
+        } else {
+          free(s, t, 0.012);
+          var nv = voice(m, t, vel * 0.9, s, true), up = hz(m) > hz(v.m);
+          nv.src.playbackRate.setValueAtTime(Math.pow(2, (up ? -SCOOP : SCOOP) / 12), t);
+          nv.src.playbackRate.linearRampToValueAtTime(1, t + SCOOP_T);
+        }
         return;
       }
       /* 搥弦、勾弦：新的音起音軟、小聲一點，前一個音很快讓位 */
