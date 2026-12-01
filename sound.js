@@ -7,6 +7,7 @@
  *   Guitar.sound.slur(midi, 延遲, 弦, 'h'|'p'|'/', 力度) 搥弦、勾弦、滑音的目標音，不重撥：
  *                                                    搥勾是左手把弦敲響或勾響（起音軟、跟前一個音緊緊接著），
  *                                                    滑音是前一個音的後半段平順地滑到目標的音高，再接上起音軟的目標音。那條弦已經沒在響就當成一般撥弦
+ *   Guitar.sound.slideIn(midi 起點, midi 目的地, 延遲, 幾秒滑到, 力度, 弦)  滑進去：只撥一次，音高從起點馬上滑到目的地、停在那裡
  *   Guitar.sound.harm(midi, 延遲, 力度, 弦)            泛音：比較純、像鐘、響得比較久。midi 給泛音實際的音高（可以不是整數）
  *   Guitar.sound.tap(midi, 延遲, 力度, 弦)             點弦：跟搥弦一樣起音軟，但那條弦前面沒有音也照樣響
  *   Guitar.sound.slideOut(弦, 延遲, 往上嗎)            滑出：那條弦正在響的音往下（或往上）滑走，邊滑邊消失
@@ -203,6 +204,17 @@
       voices[s] = null; damp(v, t + 0.05, 0.06);
     });
   }
+  /* 滑進去：只撥一次，音高從 m0 幾乎馬上開始滑，secs 秒後到 m1，然後停在 m1。聽起來是一個音，不是兩個。
+     用的是 m1 的弦聲，開頭放慢（往下滑就是放快）到 m0 的音高，再平順地回到正常的速度 */
+  function slideIn(m0, m1, delay, secs, vel, s) {
+    later(function () {
+      var t = when(delay); free(s, t, 0.012);
+      var v = voice(m1, t, vel, s, false), r0 = hz(m0) / hz(m1), hold = Math.min(0.03, secs * 0.2);
+      v.src.playbackRate.setValueAtTime(r0, t);
+      v.src.playbackRate.setValueAtTime(r0, t + hold);
+      v.src.playbackRate.exponentialRampToValueAtTime(1, t + secs);
+    });
+  }
   function ringingAt(s, t) { var v = voices[s]; return !!v && v.cut === null && v.end > t + 0.05; }
   function ringing(s, delay) { return !!ctx && ringingAt(s, (base === null ? ctx.currentTime : base) + (delay || 0)); }
   /* 滑音：GLIDE 是滑過去那一段最長幾秒（實際是起點那個音長度的一半，不超過這個數字）。
@@ -312,5 +324,5 @@
   }
   function prepare(list) { if (ctx) list.forEach(function (m) { strand(m, false); }); }
 
-  window.Guitar = { midi: midi, sound: { pluck: pluck, slur: slur, harm: harm, tap: tap, slideOut: slideOut, ringing: ringing, thud: thud, knock: knock, tick: tick, hush: hush, now: now, clock: clock, lag: lag, prepare: prepare, ready: ready } };
+  window.Guitar = { midi: midi, sound: { pluck: pluck, slur: slur, slideIn: slideIn, harm: harm, tap: tap, slideOut: slideOut, ringing: ringing, thud: thud, knock: knock, tick: tick, hush: hush, now: now, clock: clock, lag: lag, prepare: prepare, ready: ready } };
 })();

@@ -934,11 +934,33 @@
   }
   /* 滑音的起點離目標音幾秒。目標是同一條弦的下一個音（這小節後面，沒有就是下一小節的第一個），跟畫斜線的規則一樣。沒有目標就回傳 Infinity */
   var LEAD = 0.5;                                       /* 很快就滑走的起點，力道是一般的幾成 */
-  function slideSecs(b, c, s) {
+  /* 同一條弦的下一個音（這小節後面，沒有就是下一小節的第一個，跟畫斜線的規則一樣）：{ b, c, secs: 隔幾秒 }，沒有就是 null */
+  function nextOn(b, c, s) {
     var bar = song.bars[b], per = barSecs(song, bar) / bar.n, nx = song.bars[b + 1], c2;
-    for (c2 = c + 1; c2 < bar.n; c2++) if (cellOf(bar, c2, s)) return (c2 - c) * per;
-    if (nx) for (c2 = 0; c2 < nx.n; c2++) if (cellOf(nx, c2, s)) return (bar.n - c) * per + c2 * barSecs(song, nx) / nx.n;
-    return Infinity;
+    for (c2 = c + 1; c2 < bar.n; c2++) if (cellOf(bar, c2, s)) return { b: b, c: c2, secs: (c2 - c) * per };
+    if (nx) for (c2 = 0; c2 < nx.n; c2++) if (cellOf(nx, c2, s)) return { b: b + 1, c: c2, secs: (bar.n - c) * per + c2 * barSecs(song, nx) / nx.n };
+    return null;
+  }
+  /* 同一條弦的前一個音：{ b, c }，沒有就是 null */
+  function prevOn(b, c, s) {
+    var bar = song.bars[b], pv = song.bars[b - 1], c2;
+    for (c2 = c - 1; c2 >= 0; c2--) if (cellOf(bar, c2, s)) return { b: b, c: c2 };
+    if (pv) for (c2 = pv.n - 1; c2 >= 0; c2--) if (cellOf(pv, c2, s)) return { b: b - 1, c: c2 };
+    return null;
+  }
+  function slideSecs(b, c, s) { var nx = nextOn(b, c, s); return nx ? nx.secs : Infinity; }
+  /* 滑音有兩種彈法，譜上寫法一樣，要看前後文：
+     「滑進去」：很快地（0.3 秒以內）滑到一個會停住的音（目的地比起點長兩倍半以上，或後面那條弦沒有音了）。
+        真的彈的時候只撥一次，手指馬上滑過去，聽起來是一個音，起點不會停留。
+     「一個接一個」：滑到之後馬上又接下一個音（例如 7/8/7），那幾個音本身就是旋律，每個都要清楚。
+     這個音是「滑進去」的起點就回傳 { m: 目的地的音高, secs: 幾秒後到 }，不是就回傳 null */
+  function scoopTo(b, c, s) {
+    var q = cellOf(song.bars[b], c, s);
+    if (!q || q.m !== '/' || q.v === 'x' || q.nat || q.ah || q.t || q.tap || slurInto(b, c, s)) return null;   /* 起點要是一般撥出來的音 */
+    var nx = nextOn(b, c, s); if (!nx || nx.secs > 0.3) return null;
+    var tq = cellOf(song.bars[nx.b], nx.c, s); if (!tq || tq.v === 'x' || tq.nat || tq.ah) return null;
+    var af = nextOn(nx.b, nx.c, s); if (af && af.secs < nx.secs * 2.5) return null;
+    return { m: pitch(s, Number(tq.v)), secs: nx.secs };
   }
   /* 實際發出的音高：這條弦的空弦音（照調弦）＋ 移調夾 ＋ 格數 */
   function pitch(s, f) { return tuningOf(song)[s] + f + ((song && song.capo) || 0); }
@@ -958,14 +980,19 @@
     if (dir !== 'u') notes.reverse();   /* 平常和下刷由低音弦往高音弦；上刷由高往低 */
     notes.forEach(function (n, i) {
       var d = mem.indexOf(n.s) >= 0 ? (k++) * 0.045 : strum * i, m = notePitch(n);
-      var vel = (0.72 + (onBeat ? 0.06 : 0) + (n.s === top ? 0.07 : 0)) * (strum && dir === 'u' ? 0.88 : 1), into;
+      var vel = (0.72 + (onBeat ? 0.06 : 0) + (n.s === top ? 0.07 : 0)) * (strum && dir === 'u' ? 0.88 : 1), into, sc;
       if (n.mute) Guitar.sound.thud(pitch(n.s, 0), d, n.s);
       else if (n.tie && Guitar.sound.ringing(n.s, d)) { /* 連音：還在響就不重撥 */ }
       else if (n.nat || n.ah) Guitar.sound.harm(m, d, vel, n.s);
       else if (n.tap) Guitar.sound.tap(m, d, vel, n.s);
-      else if (!n.tie && (into = slurInto(b, c, n.s))) Guitar.sound.slur(m, d, n.s, into, vel);
+      else if (!n.tie && (into = slurInto(b, c, n.s))) {
+        /* 「滑進去」的目的地：這個音在起點那一格就撥了、正滑過來，還在響就不用再發聲 */
+        var pv = into === '/' ? prevOn(b, c, n.s) : null;
+        if (!(pv && scoopTo(pv.b, pv.c, n.s) && Guitar.sound.ringing(n.s, d))) Guitar.sound.slur(m, d, n.s, into, vel);
+      }
+      else if ((sc = scoopTo(b, c, n.s))) Guitar.sound.slideIn(m, sc.m, d, sc.secs, vel * 0.9, n.s);   /* 「滑進去」：只撥這一次 */
       else {
-        /* 滑音的起點：很快就滑走的（四分之一秒以內）只是帶過，彈輕一點、起音軟一點，主角是滑過去的那個音。
+        /* 「一個接一個」的滑音的起點：很快就滑走的（四分之一秒以內）彈輕一點、起音軟一點，主角是滑過去的那個音。
            按得越久越接近一般的力道，0.6 秒以上就照常 */
         var lead = 1;
         if (n.m === '/') { var len = slideSecs(b, c, n.s); lead = len <= 0.25 ? LEAD : len >= 0.6 ? 1 : LEAD + (1 - LEAD) * (len - 0.25) / 0.35; }
