@@ -1,7 +1,7 @@
 /*
  * 六線譜：MusicXML 匯出和匯入
  *
- *   TabXML.toXML(song, meter)          一首曲子 → MusicXML 文字。meter 是 { beats, sub, base }
+ *   TabXML.toXML(song, METERS)         一首曲子 → MusicXML 文字。METERS 是拍號表（每個小節可以有自己的拍號 bar.m，沒有就用 song.meter）
  *   TabXML.fromXML(text, 檔名, METERS) MusicXML 文字 → { song, notes }。notes 是要告訴使用者的事（哪些東西帶不進來）
  *   TabXML.readMxl(ArrayBuffer)        壓縮的 .mxl → Promise<MusicXML 文字>
  *
@@ -26,6 +26,8 @@
  *   琶音的方向           <arpeggiate direction="up"/>（由低音弦往高音弦）或 "down"
  *   指法圈（小節的 f）    那一格第一個音的 <fingering>（左手 T 1 2 3 4）和 <pluck>（右手 p i m a），照順序一個字一個
  * 匯入時「AH」「sl.」這種只是重複標示技巧的文字不會變成小節上方的文字。
+ * 拍號：哪一小節的拍號跟前一小節不一樣，就在那一小節寫 <time>。匯入時整首的拍號（song.meter）取用得最多的那一種，
+ * 其他的小節各自記在 bar.m。不同拍號之間八分音符一樣長（速度是照整首的拍號算的）。
  */
 (function () {
   'use strict';
@@ -51,9 +53,8 @@
   function pieces(d) { var out = []; KINDS.forEach(function (k) { while (d >= k[0]) { out.push(k); d -= k[0]; } }); return out; }
 
   /* ================= 匯出 ================= */
-  function toXML(song, meter) {
-    var base = meter.base, compound = meter.sub === 3;
-    var beatT = compound ? Q * 1.5 : Q, barT = meter.beats * beatT;   /* 一拍、一小節各幾格 */
+  function toXML(song, METERS) {
+    var wholeId = METERS[song.meter] ? song.meter : '4/4', prevId = null;
 
     /* 先走一遍，找出跨音的關係：哪個音是搥弦／勾弦／滑音的目標，哪個音後面接著連音 */
     var incoming = {}, tieOut = {}, last = [null, null, null, null, null, null];
@@ -121,17 +122,22 @@
 
     var inVolta = false;
     song.bars.forEach(function (bar, b) {
+      /* 這一小節的拍號：一拍、一小節各幾格 */
+      var mid = METERS[bar.m] ? bar.m : wholeId, meter = METERS[mid], compound = meter.sub === 3;
+      var beatT = compound ? Q * 1.5 : Q, barT = meter.beats * beatT;
+      var timeXml = '<time><beats>' + (compound ? meter.beats * 3 : meter.beats) + '</beats><beat-type>' + (compound ? 8 : 4) + '</beat-type></time>';
       var r = bar.r || {}, hold = bar.h || {}, f = bar.f || {}, kn = bar.k || {}, sd = bar.s || {}, per = bar.n / meter.beats, colT = barT / bar.n;
       out += '    <measure number="' + (b + 1) + '">\n';
+      if (b > 0 && mid !== prevId) out += '      <attributes>' + timeXml + '</attributes>\n';   /* 中途換拍號 */
+      prevId = mid;
       if (b === 0) {
-        out += '      <attributes><divisions>' + Q + '</divisions><key><fifths>0</fifths></key>' +
-          '<time><beats>' + (compound ? meter.beats * 3 : meter.beats) + '</beats><beat-type>' + (compound ? 8 : 4) + '</beat-type></time>' +
+        out += '      <attributes><divisions>' + Q + '</divisions><key><fifths>0</fifths></key>' + timeXml +
           '<clef><sign>TAB</sign><line>5</line></clef><staff-details><staff-lines>6</staff-lines>' +
           [5, 4, 3, 2, 1, 0].map(function (sn, i) { var tn = open[sn], ts = STEPS[tn % 12]; return '<staff-tuning line="' + (i + 1) + '"><tuning-step>' + ts[0] + '</tuning-step>' + (ts[1] ? '<tuning-alter>1</tuning-alter>' : '') + '<tuning-octave>' + (Math.floor(tn / 12) - 1) + '</tuning-octave></staff-tuning>'; }).join('') +
           (song.capo ? '<capo>' + song.capo + '</capo>' : '') +
           '</staff-details></attributes>\n';
-        var qpm = Math.round(song.bpm * (compound ? 1.5 : 1));
-        out += '      <direction placement="above"><direction-type><metronome><beat-unit>quarter</beat-unit>' + (compound ? '<beat-unit-dot/>' : '') + '<per-minute>' + song.bpm + '</per-minute></metronome></direction-type><sound tempo="' + qpm + '"/></direction>\n';
+        var dotted = METERS[wholeId].sub === 3, qpm = Math.round(song.bpm * (dotted ? 1.5 : 1));   /* 速度照整首的拍號算 */
+        out += '      <direction placement="above"><direction-type><metronome><beat-unit>quarter</beat-unit>' + (dotted ? '<beat-unit-dot/>' : '') + '<per-minute>' + song.bpm + '</per-minute></metronome></direction-type><sound tempo="' + qpm + '"/></direction>\n';
       }
       if (bar.rs || bar.v) {
         if (bar.v) inVolta = true;
@@ -223,7 +229,7 @@
     var title = txt(kid(root, 'work'), 'work-title') || txt(root, 'movement-title') || String(fileName || '').replace(/\.(musicxml|xml|mxl)$/i, '') || '匯入的譜';
     var song = { id: 's' + Date.now().toString(36) + Math.floor(Math.random() * 1296).toString(36), title: title, bpm: 80, at: Date.now(), bars: [] };
 
-    var div = 1, meterId = null, meter = null, octShift = 0, chrom = 0, bpmSet = false;
+    var div = 1, curId = null, meter = null, octShift = 0, chrom = 0, bpmSet = false;   /* curId：現在這一小節的拍號 */
     /* 移調夾：格數本來就是從移調夾算起，記下夾在第幾格，播放時才會升高 */
     var capoEl = deep(part, 'capo')[0], capo = capoEl ? Math.round(Number(capoEl.textContent)) : 0;
     if (capo >= 1 && capo <= 12) song.capo = capo;
@@ -235,7 +241,7 @@
     }
     if (tun.length === 6 && [0, 1, 2, 3, 4, 5].every(function (k) { return tun[k] === Math.round(tun[k]); })) { open = tun; if (tun.join() !== OPEN.join()) song.tuning = tun; }
     var xmark = 0, ahOdd = 0;
-    var grace = 0, snapped = 0, dropped = 0, badMeter = '', meterChange = false, pendingVolta = '';
+    var grace = 0, snapped = 0, dropped = 0, badMeter = '', pendingVolta = '';
     kids(part, 'measure').forEach(function (ms, mi) {
       var pos = 0, lastStart = 0, raw = [], bar = { n: 8, tag: '', c: {} }, rolls = {}, holds = {}, knocks = {}, strums = {}, rdirs = {}, fings = {};
       var cont = false, onlyKnock = false;
@@ -250,8 +256,7 @@
           var tm = kid(el, 'time');
           if (tm) {
             var id = txt(tm, 'beats') + '/' + txt(tm, 'beat-type');
-            if (!meterId) { meterId = METERS[id] ? id : '4/4'; if (!METERS[id]) badMeter = id; }
-            else if (id !== meterId && id !== badMeter) meterChange = true;
+            if (METERS[id]) curId = id; else { curId = '4/4'; badMeter = id; }   /* 不支援的拍號當成 4/4，匯入完會講 */
           }
           var tr = kid(el, 'transpose'); if (tr) { octShift = Number(txt(tr, 'octave-change')) || 0; chrom = Number(txt(tr, 'chromatic')) || 0; }
         }
@@ -324,8 +329,9 @@
             strum: sdir, rdir: arp && arp.getAttribute('direction') === 'up' ? 'd' : arp && arp.getAttribute('direction') === 'down' ? 'u' : '', fing: fg });
         }
       }
-      if (!meterId) meterId = '4/4';
-      meter = METERS[meterId]; var base = meter.beats * meter.sub, sub = meter.sub;
+      if (!curId) curId = '4/4';
+      bar.m = curId;                                          /* 先每一小節都記，全部讀完再把用得最多的那一種當成整首的拍號 */
+      meter = METERS[curId]; var base = meter.beats * meter.sub, sub = meter.sub;
       /* 每一拍找「放得下這一拍所有音的最少等分數」（最細到三十二分音符）。都放不下（五連音之類）就擠進十六分音符的格子 */
       var beatLen = div * (sub === 3 ? 1.5 : 1), order = sub === 3 ? [3, 6, 2, 4, 9, 12] : [2, 4, 3, 6, 8], ks = [], bi;
       raw.forEach(function (r) { r.beat = Math.floor(r.start / beatLen + 1e-6); r.frac = (r.start - r.beat * beatLen) / beatLen; });
@@ -366,8 +372,13 @@
     });
     if (!song.bars.length) throw new Error('empty');
 
-    if (meterId && meterId !== '4/4') song.meter = meterId;
-    var m2 = METERS[meterId || '4/4'];
+    /* 整首的拍號：用得最多的那一種（一樣多就取先出現的）。其他小節留著自己的 bar.m */
+    var tally = {}, meterId = '4/4', most = 0;
+    song.bars.forEach(function (bar) { tally[bar.m] = (tally[bar.m] || 0) + 1; });
+    song.bars.forEach(function (bar) { if (tally[bar.m] > most) { most = tally[bar.m]; meterId = bar.m; } });
+    song.bars.forEach(function (bar) { if (bar.m === meterId) delete bar.m; });
+    if (meterId !== '4/4') song.meter = meterId;
+    var m2 = METERS[meterId];
     if (song._qpm) song.bpm = Math.max(30, Math.min(200, Math.round(song._qpm / (m2.sub === 3 ? 1.5 : 1))));
     delete song._qpm;
     /* 連音是「這個音延長、不重彈」：前面同一條弦沒有音可以接的就當成一般的音 */
@@ -375,7 +386,6 @@
     song.bars.forEach(function (bar) { for (var c = 0; c < bar.n; c++) for (var s = 0; s < 6; s++) { var q = parseCell(bar.c[c + ',' + s]); if (!q) continue; if (q.t && !seen[s]) bar.c[c + ',' + s] = q.v + q.m; seen[s] = 1; } });
 
     if (badMeter) notes.push('拍號 ' + badMeter + ' 還不支援，當成 4/4 匯入，小節裡放不下的音被丟掉了');
-    if (meterChange) notes.push('曲子中途有換拍號，這裡整首只能用一種拍號，後面的小節可能對不上');
     if (snapped) notes.push(snapped + ' 個音的節奏這裡還放不下（例如五連音、六十四分音符），移到最近的十六分音符格子');
     if (grace) notes.push(grace + ' 個裝飾音沒有匯入');
     if (ahOdd) notes.push(ahOdd + ' 個人工泛音輕碰的格數不在按弦那一格的後面（例如按第 7 格、輕碰第 12 格），播放時當成高八度，請對一下原譜');

@@ -46,6 +46,7 @@
   .bar-b .no{position:absolute;left:0;top:0;font-size:11px;font-weight:800;color:var(--ink-3);font-variant-numeric:tabular-nums}
   .bar-b .tag{position:absolute;left:26px;top:-1px;font-size:12px;font-weight:800;color:var(--root)}
   .bar-b.sel .no{color:var(--root)}
+  .bar-b .no .ms{margin-left:7px;font-size:12px;font-weight:800;color:var(--ink)}
   .tg{display:grid;border-left:2px solid var(--ink-3);border-right:1px solid var(--line-strong);
     background:linear-gradient(var(--line-strong),var(--line-strong)) 0 50%/100% 1px no-repeat}
   .tg{background:repeating-linear-gradient(to bottom,transparent 0,transparent calc(var(--rh)/2 - .5px),var(--line-strong) calc(var(--rh)/2 - .5px),var(--line-strong) calc(var(--rh)/2 + .5px),transparent calc(var(--rh)/2 + .5px),transparent var(--rh))}
@@ -142,6 +143,8 @@
   .pad6{grid-template-columns:repeat(6,1fr)}
   .pad4{grid-template-columns:repeat(4,1fr)}
   .pad3{grid-template-columns:repeat(3,1fr)}
+  .padrow{display:flex;align-items:center;gap:10px;margin-top:8px;font-size:13px;font-weight:700;color:var(--ink-2)}
+  .padrow select{flex:1;min-width:0;height:40px;font:inherit;font-size:14px;font-weight:800;color:var(--ink);background:#26221C;border:1px solid #4A4036;border-radius:10px;padding:0 8px}
   .padnote{grid-column:1 / -1;margin:2px 0 0;font-size:12px;color:var(--ink-3)}
   .key.on{background:var(--ink);border-color:var(--ink);color:var(--paper)}
   .pad3 .key,.pad5 .key{height:40px}
@@ -264,6 +267,7 @@
               <p class="padnote" style="margin:0 0 6px">選到的這一拍切成：</p>
               <div class="pad3" id="divs"></div>
               <button class="key fn" type="button" data-t="res" style="width:100%;margin-top:6px">整個小節：八分 ⇄ 十六分</button>
+              <label class="padrow">這小節的拍號 <select id="barmeter"></select></label>
             </div>
             <div class="pad3" data-pad="bar" hidden>
               <button class="key fn" type="button" data-t="add">＋ 加小節</button><button class="key fn" type="button" data-t="dup">複製這小節</button><button class="key fn" type="button" data-t="del">－ 刪除這小節</button>
@@ -304,6 +308,7 @@
      小節上另外可以有（都是選填，舊資料沒有這些欄位也能讀）：
        f:{ '格':'T12' }  那一格下面的指法圈，由上到下     r:{ '格':1 | '012' }  那一格是琶音（R）：1 是那一格所有的音，字串是只包含哪幾條弦
        h:{ '格':1 }      那一格的音延長幾拍才往下走（自由拍、延長記號），可以是 0.5 的倍數
+       m:'2/4'           這一小節自己的拍號（曲子中途換拍號）。沒有就跟整首的 meter 一樣。每個小節各記各的，不是「從這裡開始換」
        k:{ '格':1 }      那一格有擊板（手敲琴身的一聲）。跟那一格的音一起響，那一格沒有音也可以
        s:{ '格':'d' | 'u' }  那一格的刷弦方向：d 是下刷（低音弦往高音弦），u 是上刷。那一格是琶音的話就是琶音的方向（沒有就是由低往高）
      f 的指法圈除了左手的 T 1 2 3 4，也可以是右手的 p i m a（例如 'am'）。
@@ -354,28 +359,33 @@
   }
   /* 拍號：beats 是一小節幾拍（節拍器響幾下），sub 是一拍幾個八分音符 */
   var METERS = { '4/4': { beats: 4, sub: 2 }, '3/4': { beats: 3, sub: 2 }, '2/4': { beats: 2, sub: 2 }, '6/8': { beats: 2, sub: 3 }, '9/8': { beats: 3, sub: 3 }, '12/8': { beats: 4, sub: 3 } };
-  function meterOf(sg) { var m = METERS[sg && sg.meter] || METERS['4/4']; return { beats: m.beats, sub: m.sub, base: m.beats * m.sub }; }
-  function isFine(sg, bar) { return bar.n > meterOf(sg).base; }
+  /* 一個小節用的拍號：小節自己有（bar.m）就用它的，沒有就用整首的。要算格數、拍子、節拍器、速度的地方都要把小節傳進來，
+     不要只傳曲子：曲子中途可以換拍號 */
+  function meterId(sg, bar) { return bar && METERS[bar.m] ? bar.m : sg && METERS[sg.meter] ? sg.meter : '4/4'; }
+  function meterOf(sg, bar) { var m = METERS[meterId(sg, bar)]; return { beats: m.beats, sub: m.sub, base: m.beats * m.sub }; }
+  function isFine(sg, bar) { return bar.n > meterOf(sg, bar).base; }
+  /* 一個小節幾秒。速度（bpm）是照整首的拍號算的；中途換拍號時八分音符一樣長（4/4 換成 6/8，八分音符不會變快） */
+  function barSecs(sg, bar) { return meterOf(sg, bar).base * 60 / sg.bpm / meterOf(sg).sub; }
   /* 每一格下面的拍子提示。4/4 類：1 & 2 &；6/8 類：1 2 3 4 5 6。切細時中間空一格 */
   function counts(sg, bar) {
-    var m = meterOf(sg), fine = isFine(sg, bar), out = [], i;
+    var m = meterOf(sg, bar), fine = isFine(sg, bar), out = [], i;
     for (i = 0; i < m.base; i++) { out.push(m.sub === 3 ? String(i + 1) : i % 2 ? '&' : String(i / 2 + 1)); if (fine) out.push(''); }
     return out;
   }
   /* 每一拍可以選的等分數。一般的拍（四分音符）：2 八分、4 十六分、8 三十二分、3 三連音、6 六連音；
      6/8 這類（附點四分音符）：3 八分、6 十六分、12 三十二分、2 二連音、4 四連音、9 十六分三連音 */
-  function divChoices(sg) { return meterOf(sg).sub === 3 ? [3, 6, 12, 2, 4, 9] : [2, 4, 8, 3, 6]; }
+  function divChoices(sg, bar) { return meterOf(sg, bar).sub === 3 ? [3, 6, 12, 2, 4, 9] : [2, 4, 8, 3, 6]; }
   /* 是不是要標數字的連音（三連音這類）。八分、十六分、三十二分不用標 */
-  function isTuplet(sg, k) { var sub = meterOf(sg).sub; return !(k === sub || k === sub * 2 || k === sub * 4); }
+  function isTuplet(sg, k, bar) { var sub = meterOf(sg, bar).sub; return !(k === sub || k === sub * 2 || k === sub * 4); }
   function gcd(a, b) { return b ? gcd(b, a % b) : a; }
-  function divs(sg, bar) { var m = meterOf(sg), per = bar.n / m.beats, out = []; for (var i = 0; i < m.beats; i++) out.push(bar.d && bar.d[i] ? bar.d[i] : per); return out; }
+  function divs(sg, bar) { var m = meterOf(sg, bar), per = bar.n / m.beats, out = []; for (var i = 0; i < m.beats; i++) out.push(bar.d && bar.d[i] ? bar.d[i] : per); return out; }
   /* 這小節實際顯示的格子：[{ c: 第幾格, beat, j: 這一拍的第幾個, k: 這一拍幾等分 }] */
   function shown(sg, bar) {
-    var m = meterOf(sg), per = bar.n / m.beats, d = divs(sg, bar), out = [];
+    var m = meterOf(sg, bar), per = bar.n / m.beats, d = divs(sg, bar), out = [];
     for (var i = 0; i < m.beats; i++) for (var j = 0; j < d[i]; j++) out.push({ c: i * per + j * per / d[i], beat: i, j: j, k: d[i] });
     return out;
   }
-  function plainDiv(sg, k) { var sub = meterOf(sg).sub; return k === sub || k === sub * 2; }
+  function plainDiv(sg, k, bar) { var sub = meterOf(sg, bar).sub; return k === sub || k === sub * 2; }
   /* 把小節的解析度乘上 f（整數），所有音和記號的位置跟著換算 */
   function scaleBar(bar, f) {
     var c2 = {}; Object.keys(bar.c).forEach(function (key) { var p = key.split(','); c2[(Number(p[0]) * f) + ',' + p[1]] = bar.c[key]; }); bar.c = c2;
@@ -389,7 +399,7 @@
   }
   /* 把某一拍改成 k 等分。那一拍裡不在新格子上的音會被刪掉（先問）。回傳 false 表示使用者取消 */
   function setBeatDiv(bar, beat, k, quiet) {
-    var m = meterOf(song), d = divs(song, bar), per = bar.n / m.beats, lo = beat * per, lost = [];
+    var m = meterOf(song, bar), d = divs(song, bar), per = bar.n / m.beats, lo = beat * per, lost = [];
     Object.keys(bar.c).forEach(function (key) { var c = Number(key.split(',')[0]); if (c >= lo && c < lo + per && ((c - lo) * k) % per) lost.push(key); });
     if (lost.length && !quiet && !confirm('這一拍改成 ' + k + ' 等分後，有 ' + lost.length + ' 個音不在新的格子上，會被刪掉。確定嗎？（之後可以按復原）')) return false;
     lost.forEach(function (key) { delete bar.c[key]; });
@@ -399,10 +409,10 @@
     /* 縮回剛好夠用的解析度；每一拍都一樣、又是八分或十六分，就變回普通的小節 */
     var need = d.reduce(function (a, x) { return a * x / gcd(a, x); }, 1), now = bar.n / m.beats;
     if (now % need === 0 && now !== need) shrinkBar(bar, now / need);
-    if (d.every(function (x) { return x === d[0]; }) && plainDiv(song, d[0])) delete bar.d;
+    if (d.every(function (x) { return x === d[0]; }) && plainDiv(song, d[0], bar)) delete bar.d;
     return true;
   }
-  function beatOf(bar, c) { return Math.floor(c / (bar.n / meterOf(song).beats)); }
+  function beatOf(bar, c) { return Math.floor(c / (bar.n / meterOf(song, bar).beats)); }
   function newBar(n) { return { n: n || (song ? meterOf(song).base : 8), tag: '', c: {} }; }   /* n 給 0 就用拍號的八分音符格數 */
 
   var sel = { b: 0, col: 0, s: 0 }, editing = false;
@@ -560,7 +570,7 @@
       function () { flashMsg('io-msg', '讀不懂這段文字：要貼分享連結'); });
   });
   $('sh-xml').addEventListener('click', function () {
-    saveFile((song.title || '未命名') + '.musicxml', TabXML.toXML(song, meterOf(song)), 'sh-msg', 'application/vnd.recordare.musicxml+xml');
+    saveFile((song.title || '未命名') + '.musicxml', TabXML.toXML(song, METERS), 'sh-msg', 'application/vnd.recordare.musicxml+xml');
   });
   $('sh-file').addEventListener('click', function () { saveFile((song.title || '未命名') + '.json', bundle([song.id]), 'sh-msg'); });
   $('sh-link').addEventListener('click', function () {
@@ -621,23 +631,36 @@
     $('tuning').addEventListener('change', function () { var v = Number(this.value); if (v < 0) return; if (v) song.tuning = TUNINGS[v][1].slice(); else delete song.tuning; song.at = Date.now(); save(); });
   }
   $('mode').addEventListener('click', function () { setEditing(!editing); paint(); });
-  /* 換拍號：每個小節改成新拍號的格數（原本切細的維持切細）。放不下的音會被丟掉，所以有音會被丟掉時先問 */
+  /* 換拍號：小節改成新拍號的格數（原本切細的維持切細）。放不下的音會被丟掉，所以有音會被丟掉時先問。
+     fit() 算一個小節換過去之後是幾格、會丟掉幾個音；refit() 真的換 */
+  function fit(bar, from, to) {
+    if (bar.d) return { n: to.base, lost: Object.keys(bar.c).length };   /* 三連音這類換拍號後位置沒有意義，整小節清空 */
+    var n = bar.n > from.base ? to.base * 2 : to.base, lost = 0;
+    Object.keys(bar.c).forEach(function (key) { if (Number(key.split(',')[0]) >= n) lost++; });
+    return { n: n, lost: lost };
+  }
+  function refit(bar, n) {
+    if (bar.d) { delete bar.d; bar.c = {}; bar.f = {}; bar.r = {}; bar.h = {}; delete bar.k; delete bar.s; }
+    ['c', 'f', 'r', 'h', 'k', 's'].forEach(function (fld) { var src = bar[fld]; if (!src) return; Object.keys(src).forEach(function (key) { if (Number(String(key).split(',')[0]) >= n) delete src[key]; }); });
+    bar.n = n;
+  }
+  /* 整首的拍號。有自己拍號的小節（bar.m）不動；剛好跟新的整首拍號一樣的，就不用再另外記 */
   function setMeter(next) {
     var from = meterOf(song), to = meterOf({ meter: next }), lost = 0;
-    var plan = song.bars.map(function (bar) {
-      if (bar.d) { lost += Object.keys(bar.c).length; return to.base; }   /* 三連音這類換拍號後位置沒有意義，整小節清空 */
-      var n = bar.n > from.base ? to.base * 2 : to.base;
-      ['c', 'f', 'r', 'h'].forEach(function (fld) { Object.keys(bar[fld] || {}).forEach(function (key) { if (Number(String(key).split(',')[0]) >= n && fld === 'c') lost++; }); });
-      return n;
-    });
+    var plan = song.bars.map(function (bar) { if (bar.m) return null; var f = fit(bar, from, to); lost += f.lost; return f.n; });
     if (lost && !confirm('換成 ' + next + ' 之後每小節的格子變少，有 ' + lost + ' 個音放不下會被刪掉。確定要換嗎？（換完可以按復原）')) { paintTitle(); return; }
-    song.bars.forEach(function (bar, i) {
-      var n = plan[i];
-      if (bar.d) { delete bar.d; bar.c = {}; bar.f = {}; bar.r = {}; bar.h = {}; delete bar.k; delete bar.s; }
-      ['c', 'f', 'r', 'h', 'k', 's'].forEach(function (fld) { var src = bar[fld]; if (!src) return; Object.keys(src).forEach(function (key) { if (Number(String(key).split(',')[0]) >= n) delete src[key]; }); });
-      bar.n = n;
-    });
+    song.bars.forEach(function (bar, i) { if (plan[i] !== null) refit(bar, plan[i]); else if (bar.m === next) delete bar.m; });
     song.meter = next; song.at = Date.now(); sel.col = 0; save(); paint();
+  }
+  /* 只換選到的這一小節的拍號（曲子中途換拍號）。next 給 '' 就是改回跟整首一樣 */
+  function setBarMeter(b, next) {
+    var bar = song.bars[b], whole = meterId(song), want = next && next !== whole ? next : '';
+    if ((bar.m || '') === want) return;
+    var f = fit(bar, meterOf(song, bar), meterOf({ meter: want || whole }));
+    if (f.lost && !confirm('這小節換成 ' + (want || whole) + ' 之後，有 ' + f.lost + ' 個音放不下會被刪掉。確定要換嗎？（換完可以按復原）')) { paintDiv(); return; }
+    refit(bar, f.n);
+    if (want) bar.m = want; else delete bar.m;
+    song.at = Date.now(); sel.col = 0; save(); paint();
   }
 
   function cellHtml(v) {
@@ -654,8 +677,10 @@
       var cols = shown(song, bar), cnt = bar.d ? null : counts(song, bar);
       /* 每一拍一樣寬，拍子裡的格子平分那一拍 */
       var tpl = 'grid-template-columns:' + cols.map(function (x) { return 'minmax(0,' + (1 / x.k).toFixed(4) + 'fr)'; }).join(' ');
-      h += '<div class="bar-b' + (cols.length >= 12 ? ' n16' : '') + (b === sel.b ? ' sel' : '') + '" data-b="' + b + '"><span class="no">' + (b + 1) + '</span>' +
-        (bar.tag ? '<span class="tag">' + esc(bar.tag) + '</span>' : '') + '<div class="tg" style="' + tpl + '">';
+      /* 這小節的拍號跟前一小節不一樣（第一小節是跟整首比）：在小節編號旁邊標出來 */
+      var mid = meterId(song, bar), turn = mid !== (b ? meterId(song, song.bars[b - 1]) : meterId(song));
+      h += '<div class="bar-b' + (cols.length >= 12 ? ' n16' : '') + (b === sel.b ? ' sel' : '') + '" data-b="' + b + '"><span class="no">' + (b + 1) + (turn ? '<b class="ms">' + mid + '</b>' : '') + '</span>' +
+        (bar.tag ? '<span class="tag"' + (turn ? ' style="left:62px"' : '') + '>' + esc(bar.tag) + '</span>' : '') + '<div class="tg" style="' + tpl + '">';
       cols.forEach(function (x) {
         var c = x.c;
         h += '<div class="col' + (x.j === 0 && x.beat ? ' beat' : '') + '" data-c="' + c + '">';
@@ -718,11 +743,11 @@
     for (c = 0; c < n; c++) { var any = !!kn[c]; for (s = 0; s < 6; s++) if (cellOf(bar, c, s)) any = true; on.push(any); }   /* 只有擊板、沒有音的格子也畫符桿 */
 
     /* 符桿和連桿：同一拍裡的音連在一起，十六分音符多一條 */
-    var beats = meterOf(song).beats, per = n / beats, fine = isFine(song, bar), tupOff = 0;
+    var beats = meterOf(song, bar).beats, per = n / beats, fine = isFine(song, bar), tupOff = 0;
     /* 有各拍不同等分的小節：一拍一拍畫。相鄰兩個音的距離在十六分音符以內多一條連桿，三十二分音符以內再多一條；三連音這類在連桿下面標數字 */
     if (bar.d) bar.d.forEach(function (kd, bi) {
       var slots = cols.filter(function (x) { return x.beat === bi; }), L = slots.filter(function (x) { return on[x.c]; });
-      var subN = meterOf(song).sub, y1 = bot + 19;
+      var subN = meterOf(song, bar).sub, y1 = bot + 19;
       function gap(a, b2) { return (b2.j - a.j) / kd; }                       /* 兩個音隔了幾分之幾拍 */
       function extra(limit, y) {
         L.forEach(function (x, i) {
@@ -736,7 +761,7 @@
       else if (L.length === 1 && L[0].j) h += '<path class="st" d="M' + X(L[0].c) + ' ' + (bot + 20) + 'q7 -3 5 -10"/>';
       extra(1 / (subN * 2), bot + 13.5);
       extra(1 / (subN * 4), bot + 8);
-      if (isTuplet(song, kd) && L.length) { tupOff = 12; h += '<text class="tp" x="' + ((X(slots[0].c) + X(slots[slots.length - 1].c)) / 2) + '" y="' + (bot + 31) + '">' + (kd === 9 ? '3·3·3' : kd) + '</text>'; }
+      if (isTuplet(song, kd, bar) && L.length) { tupOff = 12; h += '<text class="tp" x="' + ((X(slots[0].c) + X(slots[slots.length - 1].c)) / 2) + '" y="' + (bot + 31) + '">' + (kd === 9 ? '3·3·3' : kd) + '</text>'; }
     });
     for (var k = 0; k < beats && !bar.d; k++) {
       var L = []; for (c = k * per; c < (k + 1) * per; c++) if (on[c]) L.push(c);
@@ -862,7 +887,9 @@
   function paintDiv() {
     var t = $('tools'); if (!t || !song) return;
     var bar = song.bars[sel.b]; if (!bar) return;
-    var q = cellOf(bar, sel.col, sel.s), compound = meterOf(song).sub === 3, cur = divs(song, bar)[beatOf(bar, sel.col)];
+    var q = cellOf(bar, sel.col, sel.s), compound = meterOf(song, bar).sub === 3, cur = divs(song, bar)[beatOf(bar, sel.col)];
+    /* 這小節的拍號：第一個選項是「跟整首一樣」 */
+    $('barmeter').innerHTML = '<option value="">跟整首一樣（' + meterId(song) + '）</option>' + Object.keys(METERS).filter(function (k) { return k !== meterId(song); }).map(function (k) { return '<option' + (k === bar.m ? ' selected' : '') + '>' + k + '</option>'; }).join('');
     Array.prototype.forEach.call(t.querySelectorAll('[data-pad="tech"] [data-k]'), function (e) {
       var k = e.dataset.k;
       e.classList.toggle('on', !!q && (k === '~' ? !!q.t : k === 'tap' ? q.tap : k === 'nat' ? q.nat : k === 'ah' ? !!q.ah : !!q.m && k === q.m));
@@ -876,7 +903,7 @@
     var hv = (bar.h || {})[sel.col] || 0;
     t.querySelector('[data-t="hold"]').textContent = hv ? '延長 ＋（' + hv + '）' : '延長 ＋';
     t.querySelector('[data-t="hold"]').classList.toggle('on', !!hv);
-    $('divs').innerHTML = divChoices(song).map(function (k) { return '<button class="key fn' + (k === cur ? ' on' : '') + '" type="button" data-t="div" data-v="' + k + '">' + DIV_NAMES[(compound ? 'c' : 's') + k] + ' ' + k + '</button>'; }).join('');
+    $('divs').innerHTML = divChoices(song, bar).map(function (k) { return '<button class="key fn' + (k === cur ? ' on' : '') + '" type="button" data-t="div" data-v="' + k + '">' + DIV_NAMES[(compound ? 'c' : 's') + k] + ' ' + k + '</button>'; }).join('');
     t.querySelector('[data-t="rs"]').classList.toggle('on', !!bar.rs);
     t.querySelector('[data-t="re"]').classList.toggle('on', !!bar.re);
     t.querySelector('[data-t="volta"]').classList.toggle('on', !!bar.v);
@@ -909,21 +936,20 @@
   function pitch(s, f) { return tuningOf(song)[s] + f + ((song && song.capo) || 0); }
   /* 一個音（notesAt 給的）實際的音高。自然泛音：空弦加上泛音；人工泛音：按著的音再加上泛音（輕碰的格數不在按弦格後面就當成高八度） */
   function notePitch(n) { return n.nat ? pitch(n.s, 0) + harmUp(n.f) : n.ah ? pitch(n.s, n.f) + harmUp(n.ah - n.f) : pitch(n.s, n.f); }
-  /* 發出一格裡的音。at 是要發聲的時間（聲音的時鐘，播放時會提前排好），沒給就是現在。
+  /* 發出一格裡的音。播放時 step() 會先用 Guitar.sound.clock() 設好這一格的時間，這裡給的延遲都是從那個時間算起；沒設就是從現在算起。
      音會一直響到同一條弦彈下一個音或打悶音為止；搥、勾、滑的目標音不重撥；連音那條弦還在響就不重撥。
      有刷弦方向的格子一條弦一條弦依序響（下刷由低音弦往高音弦，上刷反過來），琶音也照這個方向、只是慢一點。
      力度：拍子開頭重一點，好幾個音一起彈時最高的那個（通常是旋律）重一點，上刷輕一點 */
-  function sound(b, c, at) {
+  function sound(b, c) {
     var bar = song.bars[b], mem = rollOf(bar, c), k = 0, notes = notesAt(b, c);
     var dir = (bar.s || {})[c] || '', strum = dir && !mem.length ? 0.011 : 0;   /* 刷弦：一條弦比前一條晚 11 毫秒 */
-    var onBeat = c % (bar.n / meterOf(song).beats) === 0, top = -1, topM = -1;
-    var cellT = meterOf(song).beats * 60 / song.bpm / bar.n;                     /* 一格幾秒 */
-    if (bar.k && bar.k[c]) Guitar.sound.knock(at == null ? 0 : Math.max(0, at - Guitar.sound.now()));   /* 擊板 */
+    var onBeat = c % (bar.n / meterOf(song, bar).beats) === 0, top = -1, topM = -1;
+    var cellT = barSecs(song, bar) / bar.n;                                     /* 一格幾秒 */
+    if (bar.k && bar.k[c]) Guitar.sound.knock(0);   /* 擊板 */
     if (notes.length > 1) notes.forEach(function (n) { var m = notePitch(n); if (!n.mute && m > topM) { topM = m; top = n.s; } });
     if (dir !== 'u') notes.reverse();   /* 平常和下刷由低音弦往高音弦；上刷由高往低 */
     notes.forEach(function (n, i) {
-      /* 延遲每個音當下才算，不要先算好一個共用：排好幾個音的期間聲音的時鐘可能已經往前走了一點 */
-      var d = (at == null ? 0 : Math.max(0, at - Guitar.sound.now())) + (mem.indexOf(n.s) >= 0 ? (k++) * 0.045 : strum * i), m = notePitch(n);
+      var d = mem.indexOf(n.s) >= 0 ? (k++) * 0.045 : strum * i, m = notePitch(n);
       var vel = (0.72 + (onBeat ? 0.06 : 0) + (n.s === top ? 0.07 : 0)) * (strum && dir === 'u' ? 0.88 : 1), into;
       if (n.mute) Guitar.sound.thud(pitch(n.s, 0), d, n.s);
       else if (n.tie && Guitar.sound.ringing(n.s, d)) { /* 連音：還在響就不重撥 */ }
@@ -1003,6 +1029,7 @@
     else if (k === 'down') select(sel.b, sel.col, Math.min(5, sel.s + 1));
   }
   $('tools').addEventListener('click', function (e) { var b = e.target.closest('[data-k]'); if (b) { press(b.dataset.k); paintDiv(); } });
+  $('barmeter').addEventListener('change', function () { setBarMeter(sel.b, this.value); });
   document.addEventListener('keydown', function (e) {
     if (!editing || !song || /^(INPUT|TEXTAREA)$/.test(e.target.tagName)) return;
     if ((e.ctrlKey || e.metaKey) && (e.key === 'z' || e.key === 'Z' || e.key === 'y')) {   /* Ctrl/⌘+Z 復原，加 Shift 或 Ctrl+Y 重做 */
@@ -1056,20 +1083,20 @@
       var bt = beatOf(bar, sel.col), nextK = Number(t.dataset.v);
       if (nextK === divs(song, bar)[bt]) return;
       if (!setBeatDiv(bar, bt, nextK)) return;
-      sel.col = bt * (bar.n / meterOf(song).beats);
+      sel.col = bt * (bar.n / meterOf(song, bar).beats);
       song.at = Date.now(); save(); paint(); return;
     }
-    if (k === 'add') { song.bars.splice(b + 1, 0, newBar(bar.d ? 0 : bar.n)); sel = { b: b + 1, col: 0, s: sel.s }; }
+    if (k === 'add') { song.bars.splice(b + 1, 0, newBar(bar.d || bar.m ? 0 : bar.n));   /* 新的小節用整首的拍號 */ sel = { b: b + 1, col: 0, s: sel.s }; }
     else if (k === 'dup') { song.bars.splice(b + 1, 0, JSON.parse(JSON.stringify(bar))); song.bars[b + 1].tag = ''; delete song.bars[b + 1].rs; delete song.bars[b + 1].re; delete song.bars[b + 1].v; sel = { b: b + 1, col: 0, s: sel.s }; }
     else if (k === 'res' && bar.d) {   /* 各拍等分不同的小節：整小節統一成十六分，已經都是十六分以上就統一成八分 */
-      var subN = meterOf(song).sub, allFine = bar.d.every(function (x) { return x === subN * 2; }), want = allFine ? subN : subN * 2, nb = meterOf(song).beats, drop = 0, per0 = bar.n / nb;
+      var subN = meterOf(song, bar).sub, allFine = bar.d.every(function (x) { return x === subN * 2; }), want = allFine ? subN : subN * 2, nb = meterOf(song, bar).beats, drop = 0, per0 = bar.n / nb;
       Object.keys(bar.c).forEach(function (key) { var c = Number(key.split(',')[0]); if (((c % per0) * want) % per0) drop++; });
       if (drop && !confirm('整小節改成' + (want === subN ? '八分' : '十六分') + '音符的格子，有 ' + drop + ' 個音不在新的格子上，會被刪掉。確定嗎？')) return;
       for (var bi2 = 0; bi2 < nb; bi2++) setBeatDiv(bar, bi2, want, true);
       sel.col = 0;
     }
     else if (k === 'res') {
-      var c2 = {}, lost = false, base = meterOf(song).base, wasFine = isFine(song, bar);
+      var c2 = {}, lost = false, base = meterOf(song, bar).base, wasFine = isFine(song, bar);
       Object.keys(bar.c).forEach(function (key) {
         var p = key.split(','), c = Number(p[0]);
         if (!wasFine) c2[(c * 2) + ',' + p[1]] = bar.c[key]; else if (c % 2 === 0) c2[(c / 2) + ',' + p[1]] = bar.c[key]; else lost = true;
@@ -1213,11 +1240,13 @@
   }
   /* 排一格。回傳 false 表示播完了 */
   function step(now) {
-    var b = pl.b, c = pl.c, bar = song.bars[b], mt = meterOf(song);
-    if (pl.tick && c % (bar.n / mt.beats) === 0) Guitar.sound.tick(Math.max(0, pl.t - Guitar.sound.now()), c === 0);
-    sound(b, c, pl.t);
+    var b = pl.b, c = pl.c, bar = song.bars[b], mt = meterOf(song, bar);
+    /* 這一格的節拍器和音都從 pl.t 這個時間算起。排完一定要 clock(null) 還原，不然之後點一個音試聽會排到這個時間去 */
+    Guitar.sound.clock(pl.t);
+    try { if (pl.tick && c % (bar.n / mt.beats) === 0) Guitar.sound.tick(0, c === 0); sound(b, c); }
+    finally { Guitar.sound.clock(null); }
     pl.q.push({ t: pl.t, b: b, c: c });
-    pl.t += mt.beats * 60 / song.bpm / bar.n + ((bar.h || {})[c] || 0) * 60 / song.bpm;   /* 延長記號：多停幾拍 */
+    pl.t += barSecs(song, bar) / bar.n + ((bar.h || {})[c] || 0) * 60 / song.bpm;   /* 延長記號：多停幾拍 */
     if (++pl.c >= bar.n) {
       pl.c = 0;
       if (pl.once) return finish(now);

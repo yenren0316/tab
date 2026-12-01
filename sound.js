@@ -5,7 +5,7 @@
  *   Guitar.sound.pluck(midi, 延遲秒數, 力度, 弦)       撥弦。給了弦，那條弦上還在響的音會被這個音接掉（一條弦一次只響一個音）
  *   Guitar.sound.slur(midi, 延遲, 弦, 'h'|'p'|'/', 力度) 搥弦、勾弦、滑音的目標音，不重撥：
  *                                                    搥勾是左手把弦敲響或勾響（起音軟、跟前一個音緊緊接著），
- *                                                    滑音是那條還在響的弦直接滑到新的音高。那條弦已經沒在響就當成一般撥弦
+ *                                                    滑音是前一個音先一格一格滑過來，再接上起音軟的目標音。那條弦已經沒在響就當成一般撥弦
  *   Guitar.sound.harm(midi, 延遲, 力度, 弦)            泛音：比較純、像鐘、響得比較久。midi 給泛音實際的音高（可以不是整數）
  *   Guitar.sound.tap(midi, 延遲, 力度, 弦)             點弦：跟搥弦一樣起音軟，但那條弦前面沒有音也照樣響
  *   Guitar.sound.slideOut(弦, 延遲, 往上嗎)            滑出：那條弦正在響的音往下（或往上）滑走，邊滑邊消失
@@ -14,7 +14,9 @@
  *   Guitar.sound.knock(延遲)                          擊板：手敲在琴身上的一聲。不會止住弦，正在響的音照樣響
  *   Guitar.sound.tick(延遲, 是否重拍)                  節拍器
  *   Guitar.sound.hush()                              所有還在響、或已經排好還沒響的聲音很快淡掉（按停止時用）
- *   Guitar.sound.now()                               聲音的時鐘（秒）。要排在時間 T 的音，延遲就給 T - now()
+ *   Guitar.sound.now()                               聲音的時鐘（秒）
+ *   Guitar.sound.clock(T)                            接下來的呼叫，「延遲」改成從時間 T 算起（不是從現在）。排一格的音之前設、排完用 clock(null) 還原。
+ *                                                    這樣同一格的音一定排在同一個時間；各自讀現在的時間再加延遲的話，中間被打斷就會差幾毫秒
  *   Guitar.sound.lag()                               排在時間 T 的音，實際從喇叭出來是 T + lag()（秒）。畫面要跟聽到的聲音對齊就用 now() - lag()
  *   Guitar.sound.prepare([midi, …])                  先把這些音高的弦聲算好（開始播之前用，第一個和弦才不會因為邊算邊排而晚到）
  *   Guitar.sound.ready()                             回傳 Promise<能不能播>。要播一串音之前先等它，不然手機上第一個音會沒聲音
@@ -182,8 +184,10 @@
     if (s != null) voices[s] = v;
     return v;
   }
-  /* 幾秒後的時間，至少留 10 毫秒：排在「現在」的話，等聲音那邊真的處理到，時間已經過了 */
-  function when(delay) { return ctx.currentTime + Math.max(0.01, delay || 0); }
+  /* 幾秒後的時間（有 clock(T) 就從 T 算起），而且至少在 10 毫秒以後：排在「現在」的話，等聲音那邊真的處理到，時間已經過了 */
+  var base = null;
+  function clock(T) { base = T == null ? null : T; }
+  function when(delay) { var soon = ctx.currentTime + 0.01; return Math.max(soon, (base === null ? ctx.currentTime : base) + (delay || 0)); }
   function pluckAt(t, m, vel, s) { free(s, t, 0.012); voice(m, t, vel, s, false); }
   function pluck(m, delay, vel, s) { later(function () { pluckAt(when(delay), m, vel, s); }); }
   function harm(m, delay, vel, s) { later(function () { var t = when(delay); free(s, t, 0.012); voice(m, t, vel, s, 'h'); }); }
@@ -192,24 +196,32 @@
     later(function () {
       var t = when(delay), v = voices[s];
       if (!ringingAt(s, t)) return;
-      var r = v.rate * Math.pow(2, (up ? 4 : -5) / 12);          /* 往上滑四個半音、往下滑五個，0.24 秒滑完，同時很快變小聲 */
-      v.src.playbackRate.setValueAtTime(v.rate, t); v.src.playbackRate.exponentialRampToValueAtTime(r, t + 0.24);
-      v.rate = r; voices[s] = null; damp(v, t + 0.05, 0.06);
+      /* 往上滑四格、往下滑五格，一格一格走（一格 45 毫秒），同時很快變小聲 */
+      var n = up ? 4 : 5, i;
+      for (i = 1; i <= n; i++) v.src.playbackRate.setValueAtTime(v.rate * Math.pow(2, (up ? i : -i) / 12), t + i * 0.045);
+      voices[s] = null; damp(v, t + 0.05, 0.06);
     });
   }
   function ringingAt(s, t) { var v = voices[s]; return !!v && v.cut === null && v.end > t + 0.05; }
-  function ringing(s, delay) { return !!ctx && ringingAt(s, ctx.currentTime + (delay || 0)); }
+  function ringing(s, delay) { return !!ctx && ringingAt(s, (base === null ? ctx.currentTime : base) + (delay || 0)); }
   function slur(m, delay, s, kind, vel) {
     later(function () {
       var now = ctx.currentTime, t = when(delay), v = voices[s];
       vel = vel == null ? 0.75 : vel;
       if (!ringingAt(s, t)) { pluckAt(t, m, vel, s); return; }
       if (kind === '/') {
-        /* 滑音：同一條弦一路滑上去（或下來），在目標音的時間剛好到。滑的時間最多 0.12 秒 */
-        var r = v.rate * hz(m) / hz(v.m), from = Math.max(now, t - Math.min(0.12, (t - v.at) * 0.6));
-        v.src.playbackRate.setValueAtTime(v.rate, from);
-        v.src.playbackRate.exponentialRampToValueAtTime(r, t);
-        v.end = t + (v.end - t) * v.rate / r; v.rate = r; v.m = m; v.at = t;
+        /* 滑音：手指按著弦滑過去。前一個音在最後一小段「一格一格」滑向目標（吉他有琴格，音高是一階一階跳的，不是連續的），
+           邊滑邊小聲一點；到了目標音的時間，換成一個起音軟的新音。
+           不要改回「把舊的音連續拉到新的音高、目標音不另外發聲」：那樣聽起來像合成器的滑音，
+           而且目標音只是已經變小聲的舊音，沒有起音、很快就沒了 */
+        var semi = 12 * Math.log(hz(m) / hz(v.m)) / Math.LN2, nfr = Math.max(1, Math.round(Math.abs(semi)));
+        var dur = Math.min(0.03 + 0.022 * nfr, 0.16, (t - v.at) * 0.5), from = Math.max(now + 0.005, t - dur), i;
+        if (from < t) {
+          for (i = 1; i < nfr; i++) v.src.playbackRate.setValueAtTime(v.rate * Math.pow(2, semi * i / nfr / 12), from + (t - from) * (i - 1) / (nfr - 1));
+          v.g.gain.setTargetAtTime(v.g.gain.value * 0.6, from, (t - from) / 2);
+        }
+        free(s, t, 0.016);
+        voice(m, t, vel * 0.7, s, true);
         return;
       }
       /* 搥弦、勾弦：新的音起音軟、小聲一點，前一個音很快讓位 */
@@ -290,5 +302,5 @@
   }
   function prepare(list) { if (ctx) list.forEach(function (m) { strand(m, false); }); }
 
-  window.Guitar = { midi: midi, sound: { pluck: pluck, slur: slur, harm: harm, tap: tap, slideOut: slideOut, ringing: ringing, thud: thud, knock: knock, tick: tick, hush: hush, now: now, lag: lag, prepare: prepare, ready: ready } };
+  window.Guitar = { midi: midi, sound: { pluck: pluck, slur: slur, harm: harm, tap: tap, slideOut: slideOut, ringing: ringing, thud: thud, knock: knock, tick: tick, hush: hush, now: now, clock: clock, lag: lag, prepare: prepare, ready: ready } };
 })();
